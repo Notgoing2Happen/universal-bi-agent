@@ -131,6 +131,12 @@ registerHandler('sync.status', async () => {
 });
 
 registerHandler('sync.start', async () => {
+  // Idempotent. startWatching() appends to an internal activeWatchers list, so
+  // calling it twice registers two chokidar watchers over the same folder and
+  // every subsequent change uploads twice. Watching now auto-starts on boot,
+  // which makes a redundant sync.start from the UI the normal case rather than
+  // an edge case.
+  if (isWatching) return { ok: true, alreadyWatching: true };
   startWatching();
   isWatching = true;
   return { ok: true };
@@ -835,6 +841,37 @@ if (isDev) {
 }
 
 console.error('[Sidecar] Universal BI Agent sidecar started');
+
+// Auto-start file watching.
+//
+// Watching used to begin ONLY when the UI sent sync.start, so a sidecar that
+// booted without the user opening that screen watched nothing — silently. The
+// failure is invisible from the platform side: configured watch folders are
+// still listed, existing connections still look healthy, and new files simply
+// never appear. Worse, a file registered by some other route gets a cube and
+// mappings but no agent state entry, so resolveFilePath() finds nothing and
+// every live query 404s while setup reports success.
+//
+// Configuring a watch folder IS the request to watch it, so honour that at
+// boot rather than making it depend on which screen the user visited. Guarded
+// on having somewhere to watch and credentials to sync with, so an
+// unconfigured install stays quiet. Never blocks startup — same contract as
+// the DuckDB acquisition below.
+try {
+  const bootConfig = loadConfig();
+  const folderCount = bootConfig?.watchFolders?.length || 0;
+  if (folderCount > 0 && bootConfig?.apiKey) {
+    startWatching(bootConfig);
+    isWatching = true;
+    console.error(`[Sidecar] Auto-started watching ${folderCount} folder(s) on boot`);
+  } else {
+    console.error(
+      `[Sidecar] Not auto-starting watcher (folders=${folderCount}, apiKey=${bootConfig?.apiKey ? 'set' : 'missing'})`,
+    );
+  }
+} catch (err) {
+  console.error('[Sidecar] Auto-start of file watcher failed:', err && err.message);
+}
 
 // Phase 0: if the operator opted into a native engine (allowNativeEngine /
 // AGENT_ALLOW_NATIVE_ENGINE), acquire the DuckDB CLI in the background so large
