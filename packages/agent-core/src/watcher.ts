@@ -100,33 +100,88 @@ export function startWatching(config?: AgentConfig): void {
 /**
  * Watch a single folder for file changes.
  */
+/**
+ * Decide whether chokidar should ignore a path.
+ *
+ * Exported for direct verification — this predicate is the whole extension
+ * filter now that the watcher no longer encodes extensions into a glob.
+ *
+ * @param stats supplied by chokidar when it has already statted the path.
+ */
+export function shouldIgnorePath(
+  targetPath: string,
+  stats: { isDirectory(): boolean } | undefined,
+  allowedExtensions: Set<string>,
+  userIgnores: RegExp[],
+): boolean {
+  const base = path.basename(targetPath);
+
+  if (base.startsWith('.')) return true;        // dotfiles / dotdirs
+  if (base.startsWith('~')) return true;        // Office lock files
+  if (targetPath.includes('node_modules')) return true;
+  for (const rx of userIgnores) {
+    if (rx.test(base)) return true;
+  }
+
+  // NEVER ignore a directory: chokidar stops descending into anything ignored,
+  // so a directory filtered out here would silently disable recursion.
+  if (stats?.isDirectory()) return false;
+
+  const ext = path.extname(base).toLowerCase();
+  // No extension at all — most likely a directory chokidar has not statted yet.
+  // Descend rather than risk pruning a whole subtree.
+  if (!ext) return false;
+
+  return !allowedExtensions.has(ext);
+}
+
 function watchFolder(folder: WatchFolder, config: AgentConfig): void {
-  const extensions = folder.extensions.map(ext =>
-    ext.startsWith('.') ? ext : `.${ext}`
+  const allowedExtensions = new Set(
+    folder.extensions.map(ext => (ext.startsWith('.') ? ext : `.${ext}`).toLowerCase())
   );
 
-  // Build glob pattern for chokidar
-  const patterns = extensions.map(ext => {
-    const glob = folder.recursive ? `**/*${ext}` : `*${ext}`;
-    return path.join(folder.path, glob);
-  });
-
-  const ignored = folder.ignorePatterns.map(pattern => {
-    // Convert simple patterns to regex-like
-    if (pattern.startsWith('*.')) return new RegExp(`\\.${pattern.slice(2)}$`);
+  const userIgnores = folder.ignorePatterns.map(pattern => {
+    // Convert simple patterns to regex, matched against the BASENAME.
+    if (pattern.startsWith('*.')) return new RegExp(`\\.${pattern.slice(2)}$`, 'i');
     if (pattern.startsWith('~')) return /^~/;
-    if (pattern.startsWith('.')) return /(^|[/\\])\../; // Hidden files/dirs
-    return pattern;
+    if (pattern.startsWith('.')) return /^\./;
+    // Anything else is a literal name — escape it so a stray '.' or '*' in a
+    // user pattern cannot turn into an accidental wildcard.
+    return new RegExp(`^${pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
   });
 
-  const watcher = chokidar.watch(patterns, {
-    ignored: [
-      ...ignored,
-      /(^|[/\\])\../, // Always ignore dotfiles
-      /node_modules/,
-    ],
+  // Watch the DIRECTORY as a literal path, not a glob.
+  //
+  // This previously passed chokidar `path.join(folder.path, '**/*.csv')`.
+  // chokidar v3 parses every string it is given as a glob, so any watch folder
+  // whose path contains a glob metacharacter was silently matched against
+  // nothing and NEVER emitted an event. Measured on chokidar 3.6.0:
+  //
+  //   C:\...\Universal Intelligence\test-data\**\*.csv   -> fires (path is glob-clean)
+  //   C:\...\Program Files (x86)\Report [final]\**\*.csv -> fires NOTHING
+  //
+  // `(x86)`, `[final]`, `{draft}` and `!` are all ordinary in Windows paths and
+  // all reserved in globs, so the failure is silent and permanent for those
+  // users: the file never syncs, no error is logged, and the platform shows a
+  // healthy connection whose live queries then 404 because the agent has no
+  // state entry to resolve.
+  //
+  // Two changes are needed together — passing a directory is NOT sufficient on
+  // its own, because chokidar still glob-parses the directory string:
+  //   1. hand it the folder path instead of a pattern
+  //   2. disableGlobbing so that path is treated literally
+  // Verified both ways: with globbing left on, the bracketed path above still
+  // produced zero events.
+  //
+  // Extension filtering therefore moves into `ignored`, where it is applied to
+  // resolved paths rather than encoded into a pattern.
+  const watcher = chokidar.watch(folder.path, {
+    ignored: (targetPath: string, stats?: { isDirectory(): boolean }) =>
+      shouldIgnorePath(targetPath, stats, allowedExtensions, userIgnores),
     persistent: true,
     ignoreInitial: true, // Don't trigger for existing files on start
+    disableGlobbing: true, // treat folder.path literally — see above
+    depth: folder.recursive ? undefined : 0,
     awaitWriteFinish: {
       stabilityThreshold: config.stabilityThreshold,
       pollInterval: 100,
@@ -199,7 +254,7 @@ function watchFolder(folder: WatchFolder, config: AgentConfig): void {
 
   watcher.on('ready', () => {
     console.log(`  Watching: ${folder.path}`);
-    console.log(`  Extensions: ${extensions.join(', ')}`);
+    console.log(`  Extensions: ${[...allowedExtensions].join(', ')}`);
     console.log(`  Recursive: ${folder.recursive}`);
     console.log('');
   });
