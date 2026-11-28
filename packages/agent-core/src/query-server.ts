@@ -36,6 +36,8 @@ import {
   coerceDetailRows,
 } from './parsers';
 import { getAgentVersion } from './version';
+import { loadWholeLimit, describeLoadWholeLimit } from './load-limit';
+import { selfVerifyLargeFile, usesFileStreamCheck, type LargeFileCheckResult } from './large-file-check';
 
 // Phase 0 (2026-06-07): file-size cap to prevent silent OOM crashes when
 // the sidecar tries to read a file larger than its heap budget. Reads
@@ -44,6 +46,16 @@ import { getAgentVersion } from './version';
 function getMaxFileSize(): number {
   const cfg = loadConfig();
   return cfg?.maxFileSize ?? 50 * 1024 * 1024;
+}
+
+/**
+ * The largest file this process loads WHOLE (getOrLoadParsedRows): the smaller of maxFileSize and what its heap can hold
+ * (load-limit.ts). Every big-versus-small decision of the read paths uses this, never the setting alone: a raised setting
+ * once made the agent load a 628 MB file whole and die (2026-11-28). A file over it is totalled by the DuckDB engine,
+ * which reads it from disk, and read raw only by streaming.
+ */
+function getLoadWholeLimit(): number {
+  return loadWholeLimit(loadConfig()?.maxFileSize);
 }
 
 /**
@@ -56,10 +68,12 @@ class FileTooLargeError extends Error {
   readonly fileSize: number;
   readonly limit: number;
   constructor(filePath: string, fileSize: number, limit: number) {
+    // Not "increase maxFileSize": a file over this line cannot be held in the agent's memory whatever the setting says
+    // (the line is already the smaller of the two). Its totals come from the DuckDB engine and its rows from a stream.
     super(
-      `File "${path.basename(filePath)}" is ${(fileSize / 1024 / 1024).toFixed(1)}MB, ` +
-      `exceeds the agent's ${(limit / 1024 / 1024).toFixed(0)}MB limit. ` +
-      `Increase maxFileSize in ~/.universal-bi/config.json or split the file.`,
+      `File "${path.basename(filePath)}" is ${(fileSize / 1024 / 1024).toFixed(1)} MB, more than the agent loads whole ` +
+      `(${describeLoadWholeLimit(loadConfig()?.maxFileSize)}). Its totals are worked out by the agent's DuckDB engine ` +
+      `and its rows are read as a stream; this read asked for the whole file at once.`,
     );
     this.name = 'FileTooLargeError';
     this.fileSize = fileSize;
@@ -74,7 +88,7 @@ class FileTooLargeError extends Error {
  */
 function enforceFileSizeCap(filePath: string): void {
   const stats = fs.statSync(filePath);
-  const limit = getMaxFileSize();
+  const limit = getLoadWholeLimit();
   if (stats.size > limit) {
     throw new FileTooLargeError(filePath, stats.size, limit);
   }
@@ -792,7 +806,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
           let realignDiag: Record<string, number | boolean | string> = {};
           if (query.querySpec?.profiles && query.querySpec.profiles.length) {
             let subCap = true;
-            try { subCap = fs.statSync(filePath).size <= getMaxFileSize(); } catch { /* default subCap true */ }
+            try { subCap = fs.statSync(filePath).size <= getLoadWholeLimit(); } catch { /* default subCap true */ }
             if (subCap) {
               try {
                 const v = await runRealignmentVerdict(query.querySpec.profiles, filePath);
@@ -835,7 +849,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
             const duckReadable = lext === '.csv' || lext === '.tsv' || lext === '.json' || lext === '.parquet';
             let fileBytes = 0;
             try { fileBytes = fs.statSync(filePath).size; } catch { /* leave 0 */ }
-            const isLargeFile = fileBytes > getMaxFileSize();
+            const isLargeFile = fileBytes > getLoadWholeLimit();
             // Legacy flag alone → preserve the >cap-only gate; fast-path flag → fire for ANY size.
             const sizeOK = fastPathFlag ? true : isLargeFile;
             const isV2 = !!(query.querySpec && query.querySpec.contractVersion === 2 &&
@@ -868,6 +882,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
               let fpRows: Record<string, unknown>[] | null = null;
               let fpCounters: SpecCounters | null = null;
               let fpSelfVerify: SelfVerifyResult | null = null;
+              let fpLargeCheck: LargeFileCheckResult | null = null;
               let fpErr = '';
               const selfVerifyOn = process.env.AGENT_DUCKDB_V2_SELFVERIFY === 'true'
                 && !!query.querySpec?.fullProfiles
@@ -885,15 +900,28 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                   fpRows = await runPassthroughSql(query.sqlPassthrough!.sql, filePath);
                 } else if (selfVerifyOn) {
                   // Self-verify serve path: DuckDB aggregate + one shared stream → exact realigner
-                  // (Leg 3) + JS reference agg (Leg 1) + dirty-cast (Leg 2). Runs for sub-cap AND
-                  // warm large files (the stream handles either; >256MB direct-scan → checked:false).
-                  // The platform only sends fullProfiles when building/serving the self-verify streak,
-                  // so the stream cost is platform-gated. Always returns the DuckDB rows to serve.
-                  fpSelfVerify = await selfVerifyStream(
-                    query.querySpec!,
-                    query.querySpec!.fullProfiles as Parameters<typeof selfVerifyStream>[1],
-                    filePath,
-                  );
+                  // (Leg 3) + JS reference agg (Leg 1) + dirty-cast (Leg 2). The platform only sends
+                  // fullProfiles when building/serving the self-verify streak, so the stream cost is
+                  // platform-gated. Always returns the DuckDB rows (served only once verified).
+                  // A file the engine does not hold in a table (over AGENT_DUCKDB_INMEM_MAX_BYTES) has no
+                  // stable rowid to stream by, and a file over the load-whole line has no raw path and is too big
+                  // for the warm-table check's budget: its check streams the FILE through production's own parse,
+                  // in the background, and keeps the verdict (large-file-check.ts, 2026-11-28). Until then such a
+                  // file always came back checked:false and no question about it could be answered.
+                  if (usesFileStreamCheck(filePath, fileBytes, getLoadWholeLimit())) {
+                    fpLargeCheck = await selfVerifyLargeFile(
+                      query.querySpec!,
+                      query.querySpec!.fullProfiles as Parameters<typeof selfVerifyLargeFile>[1],
+                      filePath,
+                    );
+                    fpSelfVerify = fpLargeCheck;
+                  } else {
+                    fpSelfVerify = await selfVerifyStream(
+                      query.querySpec!,
+                      query.querySpec!.fullProfiles as Parameters<typeof selfVerifyStream>[1],
+                      filePath,
+                    );
+                  }
                   fpRows = fpSelfVerify.rows;
                   fpCounters = fpSelfVerify.counters;
                 } else if (isLargeFile) {
@@ -904,6 +932,22 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                   fpRows = r.rows; fpCounters = r.counters;
                 }
               } catch (e) { fpErr = e instanceof Error ? e.message : String(e); }
+              // The check of a big file is running and DuckDB's total is not back yet: say so, with no rows, and NOT
+              // marked aggregated, so no reader takes the empty data for "no groups" (an old platform's self-verify shadow
+              // skips a reply that is not aggregated; the platform's large-file path asks again).
+              if (!fpRows && fpLargeCheck && fpLargeCheck.pending) {
+                sendFP({
+                  data: [], totalRows: -1, columns: [], aggregationApplied: false, agentVersion: getAgentVersion(),
+                  pushdownContractVersion: ver,
+                  _diag: {
+                    largeFile: true, fileBytes, fileSig: sig, engine: engineName, selfVerifySource: 'file-stream',
+                    selfVerifyPending: true, selfVerifyChecked: false, svRowsChecked: fpLargeCheck.progress.rowsChecked,
+                    svCheckStartedAt: fpLargeCheck.progress.startedAt,
+                    ...(query.querySpec?.selfVerifyShapeSig ? { selfVerifyShapeSig: query.querySpec.selfVerifyShapeSig } : {}),
+                  },
+                });
+                return;
+              }
               if (fpRows) {
                 const diag: Record<string, number | boolean | string> = {
                   ...(isLargeFile ? { largeFile: true } : { enginePushdown: true }),
@@ -932,6 +976,15 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                     diag.svSuspectedShift = fpSelfVerify.realignSummary.suspectedShift;
                     diag.svTotal = fpSelfVerify.realignSummary.total;
                   }
+                }
+                // The check of a file the engine does not hold: still running (pending, how far it has got),
+                // or how it ended. A pending reply's rows are DuckDB's, unverified; the platform waits or asks again.
+                if (fpLargeCheck) {
+                  diag.selfVerifySource = 'file-stream';
+                  diag.selfVerifyPending = fpLargeCheck.pending;
+                  diag.svRowsChecked = fpLargeCheck.progress.rowsChecked;
+                  diag.svCheckStartedAt = fpLargeCheck.progress.startedAt;
+                  if (fpLargeCheck.progress.ended) diag.svCheckEnded = fpLargeCheck.progress.ended;
                 }
                 sendFP({ data: fpRows, totalRows: fpCounters ? fpCounters.totalSourceRows : -1, columns: inferColumns(fpRows), aggregationApplied: true, agentVersion: getAgentVersion(), pushdownContractVersion: ver, _diag: diag });
                 return;
@@ -976,7 +1029,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
             // totalRows). The platform may hint streamingDetail for any size (it can't see
             // the agent's file size); the agent decides big-vs-small here.
             let sdBig = false;
-            try { sdBig = fs.statSync(filePath).size > getMaxFileSize(); } catch { sdBig = false; }
+            try { sdBig = fs.statSync(filePath).size > getLoadWholeLimit(); } catch { sdBig = false; }
             if (query.streamingDetail === true && sdBig
                 && !query.aggregationSpec && !query.querySpec && !query.sqlPassthrough && !query.detailPassthrough
                 && (sdExt === '.csv' || sdExt === '.tsv')) {
