@@ -17,7 +17,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { AgentConfig } from './config';
-import { recordSync, getFileState, removeFileState, loadState, saveState, canonicalPathKey } from './state';
+import { recordSync, getFileState, removeFileState, loadState, saveState, canonicalPathKey, computeFileHash } from './state';
+import { loadWholeLimit, describeLoadWholeLimit } from './load-limit';
 import { normalizeColumnName, parseCsvLine, streamCsvRows, streamJsonRows, reservoirSampleWithColumnDiscovery } from './parsers';
 
 export interface UploadResult {
@@ -96,7 +97,7 @@ function sampleColumnValues(allValues: unknown[]): unknown[] {
  * config doesn't have credentials. Callers fall back to heuristic parsing.
  */
 async function getStructureDecisionFromAI(
-  buffer: Buffer,
+  input: { excelBuffer?: Buffer; headText?: string },
   fileType: 'csv' | 'excel' | 'tsv' | 'json',
   fileName: string,
   contentHash: string,
@@ -111,7 +112,8 @@ async function getStructureDecisionFromAI(
 
   if (fileType === 'excel') {
     const XLSX = require('xlsx');
-    const workbook = XLSX.read(buffer, { type: 'buffer' });
+    if (!input.excelBuffer) return null;
+    const workbook = XLSX.read(input.excelBuffer, { type: 'buffer' });
     const sheetNames: string[] = workbook.SheetNames || [];
     sheets = sheetNames.map((name: string) => ({
       name,
@@ -123,7 +125,9 @@ async function getStructureDecisionFromAI(
     }));
   } else {
     // CSV / TSV / delimited — read first 30 lines and pre-split optimistically
-    const text = buffer.toString('utf-8').replace(/^﻿/, '');
+    // Only the file's HEAD is read (readHeadText): the whole file was once read and turned into one string here,
+    // which no file over V8's string limit (~512 MB) survives, whatever maxFileSize says (2026-11-28).
+    const text = (input.headText ?? '').replace(/^﻿/, '');
     rawTextSample = text.slice(0, 2000);
     const lines = text.split(/\r?\n/).filter(l => l.length > 0).slice(0, 30);
     // Pre-split by comma; AI will detect actual delimiter from rawTextSample
@@ -531,6 +535,36 @@ function inferType(samples: unknown[]): string {
 /**
  * Detect file type from extension.
  */
+/** The bytes of a file's head the table-structure step reads: plenty for its 30 lines and 2,000-character sample. */
+export const HEAD_SAMPLE_BYTES = 1024 * 1024;
+
+/**
+ * The start of a text file, at most `maxBytes`, cut at its last line break when the file is longer (so no line is sent
+ * cut short). Reads only those bytes: never the whole file.
+ */
+export function readHeadText(filePath: string, maxBytes: number): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, Math.max(0, maxBytes));
+    const buf = Buffer.alloc(len);
+    let read = 0;
+    while (read < len) {
+      const n = fs.readSync(fd, buf, read, len - read, read);
+      if (n <= 0) break;
+      read += n;
+    }
+    let head = buf.subarray(0, read);
+    if (size > read) {
+      const lastBreak = head.lastIndexOf(0x0a);
+      if (lastBreak >= 0) head = head.subarray(0, lastBreak + 1);
+    }
+    return head.toString('utf-8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function detectFileType(fileName: string): string {
   const ext = fileName.toLowerCase().split('.').pop();
   if (ext === 'csv' || ext === 'tsv') return 'csv';
@@ -562,29 +596,32 @@ export async function uploadFile(
     return { success: false, error: `Unsupported file type: ${fileName}` };
   }
 
-  // Phase 0 (2026-06-07): refuse oversized files BEFORE the full bulk read.
-  // Pre-fix: fs.readFileSync allocates ~fileSize bytes synchronously; on a
-  // ~500MB file the V8 heap (default ~1.5GB) is pinned for the entire upload
-  // and a 1GB+ file simply OOM-kills the sidecar with no user-facing error.
-  // Post-fix: structured error returned to the platform; user sees a clear
-  // "file too large" message with the actual cap, not a silent timeout.
-  const fileSizeLimit = config?.maxFileSize ?? 50 * 1024 * 1024;
-  if (stats.size > fileSizeLimit) {
-    return {
-      success: false,
-      error:
-        `File "${fileName}" is ${(stats.size / 1024 / 1024).toFixed(1)}MB, ` +
-        `exceeds the agent's ${(fileSizeLimit / 1024 / 1024).toFixed(0)}MB limit. ` +
-        `Increase maxFileSize in ~/.universal-bi/config.json or split the file.`,
-    };
+  // Only an Excel workbook is loaded whole here (the xlsx library needs the whole buffer), so only it is held to the
+  // agent's load-whole line: the smaller of maxFileSize and what this process's memory can hold (load-limit.ts).
+  // CSV/TSV and JSON are registered from a head sample (the table-structure step), a streamed schema read (parseCsvSchema,
+  // parseJsonSchema) and a streamed hash, so a file of any size registers, and its reads are totalled by the DuckDB
+  // engine or streamed. Until 2026-11-28 every file was read whole here and refused over maxFileSize, and a CSV over
+  // ~512 MB failed whatever the setting said (one string of the whole file, past V8's string limit).
+  if (fileType === 'excel') {
+    const limit = loadWholeLimit(config?.maxFileSize);
+    if (stats.size > limit) {
+      return {
+        success: false,
+        error:
+          `Excel file "${fileName}" is ${(stats.size / 1024 / 1024).toFixed(1)} MB. An Excel workbook is read whole into the ` +
+          `agent's memory, and the most it can read whole is ${describeLoadWholeLimit(config?.maxFileSize)}. ` +
+          `Saving the sheet as CSV lets the agent read a file of any size.`,
+      };
+    }
   }
 
-  // Read and parse the file locally
-  const buffer = fs.readFileSync(resolved);
+  // The whole buffer only for Excel; the file's head only for CSV/TSV.
+  const excelBuffer = fileType === 'excel' ? fs.readFileSync(resolved) : undefined;
+  const headText = fileType === 'csv' ? readHeadText(resolved, HEAD_SAMPLE_BYTES) : undefined;
 
-  // Compute a content hash from raw file bytes — used as the AI #10 cache key
-  // so re-uploads of the same file content reuse the cached structure decision.
-  const fileBytesHash = crypto.createHash('sha256').update(buffer).digest('hex');
+  // A content hash of the raw file bytes, streamed (never the whole file in memory): the AI #10 cache key, so
+  // re-uploads of the same file content reuse the cached structure decision.
+  const fileBytesHash = await computeFileHash(resolved);
 
   // Ask AI #10 (on the platform) how to parse this file: which sheet, which
   // header row, which delimiter. Returns null if offline or AI fails — parsers
@@ -592,7 +629,7 @@ export async function uploadFile(
   let structureDecision: TableStructureDecision | null = null;
   if (fileType === 'csv' || fileType === 'excel') {
     structureDecision = await getStructureDecisionFromAI(
-      buffer,
+      { excelBuffer, headText },
       fileType,
       fileName,
       fileBytesHash,
@@ -605,24 +642,19 @@ export async function uploadFile(
 
   try {
     if (fileType === 'csv') {
-      // Phase 2b (2026-06-08): CSV now streams through csv-parse +
-      // reservoir-sample (mirrors Phase 2a's JSON path). The `buffer` arg
-      // is no longer used by parseCsvSchema (kept around just for the
-      // AI #10 structureDecision lookup above + the fileBytesHash);
-      // parser re-opens the file as a stream.
+      // Phase 2b (2026-06-08): CSV streams through csv-parse + reservoir-sample (mirrors the JSON path); the file is
+      // never held whole (since 2026-11-28 not even for the structure step or the hash).
       const result = await parseCsvSchema(resolved, structureDecision);
       columns = result.columns;
       rowCount = result.rowCount;
     } else if (fileType === 'json') {
-      // Phase 2 (2026-06-08): JSON now uses streamJsonRows + reservoir
-      // sampling. The `buffer` arg is no longer used (kept around just for
-      // fileBytesHash above); the parser re-opens the file as a stream so
-      // peak memory is bounded by the reservoir size, not the file size.
+      // Phase 2 (2026-06-08): JSON uses streamJsonRows + reservoir sampling, so peak memory is bounded by the reservoir
+      // size, not the file size.
       const result = await parseJsonSchema(resolved);
       columns = result.columns;
       rowCount = result.rowCount;
     } else if (fileType === 'excel') {
-      const result = parseExcelSchema(buffer, structureDecision);
+      const result = parseExcelSchema(excelBuffer!, structureDecision);
       columns = result.columns;
       rowCount = result.rowCount;
     } else {

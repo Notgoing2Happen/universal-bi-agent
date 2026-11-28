@@ -31,6 +31,7 @@ import { spawn } from 'child_process';
 import { getConfigDir } from './config';
 import type { QuerySpec, SpecAggregation, SpecFilter, SpecDateTrunc, SpecColumnProfile } from './query-spec';
 import { realignRows } from './integrity/realigner-runtime';
+import { heapSafeLoadBytes } from './load-limit';
 import type { ValueProfile, RealignBatchSummary, RealignBatchOptions } from './integrity/realigner-runtime';
 
 type Rows = Record<string, unknown>[];
@@ -430,6 +431,13 @@ function logEngineMiss(reason: string, detail: string, sql: string): void {
  * Output parity: the engine renders rows via DuckDB's own `to_json` → byte-identical to the CLI
  * `-json` path, so the platform shadow gate compares like-for-like.
  */
+/** The largest engine reply this process reads: what its heap can hold parsed (heap limit / 40, as for a file loaded whole). */
+export function engineReplyBudgetBytes(): number {
+  const override = Number(process.env.AGENT_ENGINE_REPLY_MAX_BYTES);
+  if (override > 0) return override;
+  return Math.max(16 * 1024 * 1024, heapSafeLoadBytes());
+}
+
 export function runViaRustEngine(sql: string, filePath: string, timeoutMs: number): Promise<Rows | null> {
   const port = process.env.AGENT_DUCKDB_RPC_PORT;
   if (!port) return Promise.resolve(null);
@@ -456,9 +464,26 @@ export function runViaRustEngine(sql: string, filePath: string, timeoutMs: numbe
         },
       },
       (res) => {
+        // A reply is held whole (chunks, joined, a string, then objects: several times its size), so it is read only up
+        // to the bytes this process can hold that way (2026-11-28): the engine's own cap is 256 MB, which parsed is
+        // more than the sidecar's whole heap. Past it the read stops, and the call is an engine miss (logged), never OOM.
+        const replyBudget = engineReplyBudgetBytes();
+        let replyBytes = 0;
         const chunks: Buffer[] = [];
-        res.on('data', (d) => chunks.push(d as Buffer));
+        res.on('data', (d) => {
+          if (settled) return;
+          replyBytes += (d as Buffer).length;
+          if (replyBytes > replyBudget) {
+            logEngineMiss('reply-too-large', `reply passed ${replyBudget} bytes; read stopped`, sql);
+            chunks.length = 0;
+            done(null);
+            try { req.destroy(); } catch { /* noop */ }
+            return;
+          }
+          chunks.push(d as Buffer);
+        });
         res.on('end', () => {
+          if (settled) return;
           const raw = Buffer.concat(chunks).toString('utf8');
           try {
             const parsed = JSON.parse(raw);
@@ -737,7 +762,8 @@ async function streamWarmBatches(
   }
 }
 
-function freshRealignSummary(): RealignBatchSummary {
+/** Exported for the large-file check (large-file-check.ts), which streams the file itself. */
+export function freshRealignSummary(): RealignBatchSummary {
   return {
     total: 0, aligned: 0, realigned: 0, quarantined: 0, suspectedShift: 0,
     realignedByKind: { shiftOnly: 0, swapOnly: 0, shiftPlusSwap: 0 },
@@ -748,7 +774,7 @@ function freshRealignSummary(): RealignBatchSummary {
 /** Add a per-batch summary into the accumulator (counters add; examples concat to `cap`).
  *  realignRows' summary is purely additive across disjoint row partitions, so this
  *  reconstructs the full-load summary exactly. */
-function mergeRealignSummary(acc: RealignBatchSummary, b: RealignBatchSummary, cap: number): void {
+export function mergeRealignSummary(acc: RealignBatchSummary, b: RealignBatchSummary, cap: number): void {
   acc.total += b.total;
   acc.aligned += b.aligned;
   acc.realigned += b.realigned;

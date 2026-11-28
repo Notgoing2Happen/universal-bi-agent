@@ -18,6 +18,16 @@ import { AGENT_VERSION } from './version.mjs';
 // touches anything that depends on it. See packages/agent-core/src/version.ts.
 process.env.AGENT_VERSION = AGENT_VERSION;
 
+// A stray promise rejection is logged, not fatal (2026-11-28). Node ends the process on an unhandled rejection, and this
+// process is the read server and the platform relay for all of the user's files: one unhandled promise (the parse cache's
+// clean-up after a refused file, fixed in agent-core file-cache.ts) ended it a moment after every refusal of a file over
+// the load-whole line, so every later read of every file failed until the app was reopened. The error and its stack go
+// to stderr, which the app copies to ~/.universal-bi/sidecar.log. An uncaught exception still ends the process (its
+// state is then unknown), and the app starts it again (src-tauri/src/lib.rs, ensure_sidecar_running).
+process.on('unhandledRejection', (reason) => {
+  console.error('[Sidecar] unhandled promise rejection (kept running):', reason instanceof Error ? (reason.stack || reason.message) : String(reason));
+});
+
 import { WebSocketServer } from 'ws';
 import {
   startQueryServer,

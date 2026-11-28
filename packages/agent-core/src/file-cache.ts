@@ -30,6 +30,8 @@
  *
  * Kill switch: set AGENT_FILECACHE_DISABLED=1 to bypass entirely (always parse).
  */
+import * as fs from 'fs';
+import * as v8 from 'v8';
 import { canonicalPathKey, computeFileHash } from './state';
 
 type Rows = Record<string, unknown>[];
@@ -50,6 +52,63 @@ const MAX_BYTES = Math.max(
 );
 
 const cache = new Map<string, CacheEntry>();
+
+/**
+ * Whole-file loads reserve their memory before they start (2026-11-28). A file under the load-whole line is safe on its
+ * own, but the sidecar starts every relayed question at once, so several files PARSE at the same time, and a parse peaks
+ * far above what its rows then hold (measured: a 29 MB CSV peaked at 296 MB and its 1,000,000 rows then held 117 MB).
+ * Four 22-30 MB files parsing together, with the files the cache keeps, took the 2 GB sidecar heap past its limit, twice.
+ * So a load reserves LOAD_RESERVE_FACTOR x its file size (the measured ~10x, with room); while the reservations and the
+ * cached rows would pass LOAD_MEMORY_SHARE of the heap, the least recently used cached files are let go, then the load
+ * waits for another to finish. A load with nothing else reserved always goes ahead: the load-whole line already keeps one
+ * file within the heap.
+ */
+const LOAD_RESERVE_FACTOR = Math.max(1, Number(process.env.AGENT_LOAD_RESERVE_FACTOR) || 12);
+function loadMemoryBudget(): number {
+  const share = Number(process.env.AGENT_LOAD_MEMORY_SHARE) || 0.6;
+  return Math.floor(v8.getHeapStatistics().heap_size_limit * Math.min(0.95, Math.max(0.1, share)));
+}
+let reserved = 0;
+const waiting: Array<() => void> = [];
+
+function evictForRoom(needed: number): void {
+  const budget = loadMemoryBudget();
+  while (cache.size > 0 && reserved + needed + totalBytes() > budget) {
+    let lruKey: string | undefined;
+    let lru = Infinity;
+    for (const [k, e] of cache) {
+      if (e.lastUsed < lru) {
+        lru = e.lastUsed;
+        lruKey = k;
+      }
+    }
+    if (lruKey === undefined) break;
+    cache.delete(lruKey);
+  }
+}
+
+async function reserveLoad(bytes: number): Promise<() => void> {
+  for (;;) {
+    evictForRoom(bytes);
+    if (reserved === 0 || reserved + bytes + totalBytes() <= loadMemoryBudget()) {
+      reserved += bytes;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        reserved -= bytes;
+        const next = waiting.splice(0, waiting.length);
+        for (const w of next) w();
+      };
+    }
+    await new Promise<void>((r) => waiting.push(r));
+  }
+}
+
+/** For tests: what is reserved now, and the budget. */
+export function __loadMemory(): { reserved: number; cached: number; budget: number } {
+  return { reserved, cached: totalBytes(), budget: loadMemoryBudget() };
+}
 // Single-flight: dedupe concurrent parses of the SAME (path, content) so a
 // fan-out / paging burst on a cold file triggers one parse, not N.
 const inflight = new Map<string, Promise<Rows>>();
@@ -59,8 +118,11 @@ const inflight = new Map<string, Promise<Rows>>();
  * 200 rows (JSON length) ×2 for UTF-16 + object/key-string overhead. Bounded, not
  * exact — a static fileSize×multiplier under-counts because JS object overhead
  * scales with column count × row count, so we sample real rows instead.
+ * (Measured 2026-11-28: 1,000,000 parsed rows of a 29 MB, 4-column CSV hold 117 MB, 123 bytes a row, where this
+ * estimates 190: it over-counts what is held, so the cache's byte cap is safe. What it does not see is the PARSE, which
+ * peaked at about 10x the file's size; that is what the load reservation below is for.)
  */
-function estimateBytes(rows: Rows): number {
+export function estimateBytes(rows: Rows): number {
   if (!rows.length) return 0;
   const n = Math.min(rows.length, 200);
   let sample = 0;
@@ -134,20 +196,34 @@ export async function getOrLoadParsedRows(
   let p = inflight.get(flightKey);
   if (!p) {
     p = (async () => {
-      const rows = await loader(filePath);
+      let fileBytes = 0;
+      try { fileBytes = fs.statSync(filePath).size; } catch { /* the loader reports a missing file */ }
+      const release = await reserveLoad(fileBytes * LOAD_RESERVE_FACTOR);
+      let rows: Rows;
+      try {
+        rows = await loader(filePath);
+      } finally {
+        release();
+      }
       const bytes = estimateBytes(rows);
       // Don't let a single oversized file evict everything (and itself) — cache
       // only if it fits the byte budget; otherwise it just re-parses each time.
       if (bytes <= MAX_BYTES) {
+        evictForRoom(bytes);
         cache.set(key, { rows, sha256: sha, bytes, lastUsed: Date.now() });
         evictIfNeeded();
       }
       return rows;
     })();
     inflight.set(flightKey, p);
-    void p.finally(() => {
+    // Clean-up on either outcome, with BOTH handlers: `p.finally(...)` made a second promise that rejected with p's reason
+    // and nothing handled, and Node ends the process on an unhandled rejection. Every load that threw (FileTooLargeError
+    // for a file over the load-whole line, a parse error) took the whole sidecar down a moment after its 413 was sent:
+    // one raw read of the 10M-row file ended it within 3 s (2026-11-28), and with it every read of the user's files.
+    const clear = () => {
       if (inflight.get(flightKey) === p) inflight.delete(flightKey);
-    });
+    };
+    p.then(clear, clear);
   }
   return { rows: await p, cacheHit: false, sha256: sha };
 }
