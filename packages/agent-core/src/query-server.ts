@@ -473,6 +473,19 @@ export class BoundedTopK {
   result(): Record<string, unknown>[] { return this.h.slice().sort((a, b) => this.cmp(a, b)).map((e) => e.row); }
 }
 
+/**
+ * `Date.parse` as the platform's server sees it: that server runs in UTC, so a date-time with no zone is a UTC time there.
+ * `Date.parse` reads such a string in THIS machine's zone; it reads an ISO date alone, or a string with an explicit zone,
+ * the same everywhere. So only the strings read in the local zone are moved to what they read as in UTC.
+ */
+export function parseDateLikeUtcServer(s: string): number {
+  const t = Date.parse(s);
+  if (Number.isNaN(t)) return t;
+  const str = s.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str) || /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str) || /\b(?:GMT|UTC)\b/i.test(str)) return t;
+  return t - new Date(t).getTimezoneOffset() * 60000;
+}
+
 export function applyFilters(rows: Record<string, unknown>[], filters: QueryRequest['filters']): Record<string, unknown>[] {
   if (!filters || filters.length === 0) return rows;
 
@@ -520,10 +533,15 @@ export function applyFilters(rows: Record<string, unknown>[], filters: QueryRequ
       // platform's orderedCompare — an ISO-date value compares as a DATE, else
       // numeric. Without this, Number('2024-01-01')=NaN makes every date-range
       // filter false → wrong honesty counters (filteredRows/nullMeasureRows).
+      // (2026-11-28) Exactly the platform's orderedCompare (packages/connectors row-filter.ts): a date compare when EITHER
+      // side starts with an ISO date and both parse, else numeric; and dates read as the platform's server reads them,
+      // in UTC (parseDateLikeUtcServer). On a machine in another zone `Date.parse('2024-01-31T23:59:59.999')` is a local
+      // time, so a date range ended hours away from where the platform ends it.
       const ordered = (cmp: (a: number, b: number) => boolean): boolean => {
-        if (/^\d{4}-\d{2}-\d{2}/.test(String(v0))) {
-          const a = Date.parse(String(val)), b = Date.parse(String(v0));
-          return Number.isNaN(a) || Number.isNaN(b) ? false : cmp(a, b);
+        const aStr = String(val), bStr = String(v0);
+        if (/^\d{4}-\d{2}-\d{2}/.test(aStr) || /^\d{4}-\d{2}-\d{2}/.test(bStr)) {
+          const a = parseDateLikeUtcServer(aStr), b = parseDateLikeUtcServer(bStr);
+          if (!Number.isNaN(a) && !Number.isNaN(b)) return cmp(a, b);
         }
         return cmp(Number(val), Number(v0));
       };
@@ -913,6 +931,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                       query.querySpec!,
                       query.querySpec!.fullProfiles as Parameters<typeof selfVerifyLargeFile>[1],
                       filePath,
+                      { applyFilters: (rows, filters) => applyFilters(rows, filters as QueryRequest['filters']) },
                     );
                     fpSelfVerify = fpLargeCheck;
                   } else {
@@ -941,7 +960,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                   pushdownContractVersion: ver,
                   _diag: {
                     largeFile: true, fileBytes, fileSig: sig, engine: engineName, selfVerifySource: 'file-stream',
-                    selfVerifyPending: true, selfVerifyChecked: false, svRowsChecked: fpLargeCheck.progress.rowsChecked,
+                    selfVerifyPending: true, selfVerifyChecked: false, selfVerifyFilters: true, svRowsChecked: fpLargeCheck.progress.rowsChecked,
                     svCheckStartedAt: fpLargeCheck.progress.startedAt,
                     ...(query.querySpec?.selfVerifyShapeSig ? { selfVerifyShapeSig: query.querySpec.selfVerifyShapeSig } : {}),
                   },
@@ -981,6 +1000,9 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                 // or how it ended. A pending reply's rows are DuckDB's, unverified; the platform waits or asks again.
                 if (fpLargeCheck) {
                   diag.selfVerifySource = 'file-stream';
+                  // This agent's check applies the question's filters to its reference total (v0.1.57): the platform asks
+                  // it filtered questions only when its reply says so.
+                  diag.selfVerifyFilters = true;
                   diag.selfVerifyPending = fpLargeCheck.pending;
                   diag.svRowsChecked = fpLargeCheck.progress.rowsChecked;
                   diag.svCheckStartedAt = fpLargeCheck.progress.startedAt;

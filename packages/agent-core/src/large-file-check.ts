@@ -149,7 +149,7 @@ const NOT_CHECKED = (duck: { rows: Rows | null; counters: SpecCounters | null })
 });
 
 /** Stream the file through production's parse into the realigner and the reference aggregate; the verdict at the end. */
-async function runCheck(entry: CheckEntry, spec: QuerySpec, fullProfiles: Record<string, ValueProfile | undefined>, filePath: string, sig: string): Promise<SelfVerifyResult> {
+async function runCheck(entry: CheckEntry, spec: QuerySpec, fullProfiles: Record<string, ValueProfile | undefined>, filePath: string, sig: string, options: LargeFileCheckOptions = {}): Promise<SelfVerifyResult> {
   const duck = await entry.duck;
   if (!duck.rows || !duck.counters) { entry.progress.ended = 'engine_miss'; return NOT_CHECKED(duck); }
   const profileCount = Object.values(fullProfiles).filter((p) => p != null).length;
@@ -165,10 +165,14 @@ async function runCheck(entry: CheckEntry, spec: QuerySpec, fullProfiles: Record
   let normNames: string[] = [];
   let renamed = false;
   let batch: Rows = [];
+  const filters = Array.isArray(spec.filters) ? spec.filters : [];
+  if (filters.length > 0 && !options.applyFilters) { entry.progress.ended = 'error'; return NOT_CHECKED(duck); }
   const flush = () => {
     if (!batch.length) return;
+    // The realigner sees every row (production repairs a shifted row before any filter reads it); the reference total
+    // only the rows the question's filters keep.
     mergeRealignSummary(realignSummary, realignRows(batch, normNames, fullProfiles, ralOpts).summary, 5);
-    jsAgg.accumulate(batch);
+    jsAgg.accumulate(filters.length > 0 ? options.applyFilters!(batch, filters) : batch);
     entry.progress.rowsChecked += batch.length;
     batch = [];
   };
@@ -229,10 +233,21 @@ async function runCheck(entry: CheckEntry, spec: QuerySpec, fullProfiles: Record
  * (file version, shape, profiles); returns its verdict when it has ended, else the DuckDB rows with `pending`.
  * A check that cannot start (too many running) is reported pending with no rows checked; the next ask starts it.
  */
+export interface LargeFileCheckOptions {
+  /**
+   * The read server's own filter evaluation (query-server.ts applyFilters: the platform's applyFiltersInMemory, dates read
+   * in UTC), passed in so this module does not import the read server. The reference total applies the question's filters
+   * with it, after the realigner has seen every row, as production does (2026-11-28): without it the reference totalled
+   * every row, never equalled DuckDB's filtered total, and no filtered question could pass.
+   */
+  applyFilters?: (rows: Rows, filters: unknown[]) => Rows;
+}
+
 export async function selfVerifyLargeFile(
   spec: QuerySpec,
   fullProfiles: Record<string, ValueProfile | undefined>,
   filePath: string,
+  options: LargeFileCheckOptions = {},
 ): Promise<LargeFileCheckResult> {
   const sig = fileVersionSig(filePath);
   const fileBytes = sig ? Number(sig.split(':')[1]) : 0;
@@ -256,7 +271,7 @@ export async function selfVerifyLargeFile(
     }
     const duck = runSpecWithCounters(spec, filePath, duckOpts).catch(() => ({ rows: null, counters: null }));
     const created: CheckEntry = { key, duck, progress: { ...empty }, done: null as unknown as Promise<SelfVerifyResult>, result: null, endedAt: 0, lastAsked: Date.now() };
-    created.done = runCheck(created, spec, fullProfiles, filePath, sig)
+    created.done = runCheck(created, spec, fullProfiles, filePath, sig, options)
       .catch(async () => { created.progress.ended = 'error'; return NOT_CHECKED(await created.duck); })
       .then((r) => { created.result = r; created.endedAt = Date.now(); trimKept(); return r; });
     checks.set(key, created);

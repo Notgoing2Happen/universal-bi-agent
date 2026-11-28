@@ -45,6 +45,6 @@ export function describeLoadWholeLimit(configuredMaxFileSize: number | undefined
     ? configuredMaxFileSize
     : DEFAULT_MAX_FILE_SIZE;
   return limit < configured
-    ? `${mb(limit)}, what the agent's memory can hold for a file loaded whole (its maxFileSize setting is ${mb(configured)})`
-    : `${mb(limit)} (its maxFileSize setting)`;
+    ? `${mb(limit)}, what the agent's memory can hold for a file loaded whole; its maxFileSize setting is ${mb(configured)}`
+    : `${mb(limit)}, its maxFileSize setting`;
 }
