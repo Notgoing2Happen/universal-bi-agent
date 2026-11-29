@@ -937,6 +937,102 @@ export function scoreClassifiedAgainstProfile(value: unknown, classified: Classi
   return Math.max(0, Math.min(1, score));
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// What the samples showed (used by the realignment engine to compare arrangements)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * How a value sits against what a profile's SAMPLES showed: 'fit'; 'unusual' (a number outside the sampled range, a text
+ * outside the sampled lengths, an empty cell where every sample had a value: what an ordinary value often is when a profile
+ * was built from 10 of them); 'miss' (a value of another type, a fraction where every sample was a whole number, a value
+ * the column's own pattern does not match, or one the score already calls a mismatch); or 'open' (empty, in a column that
+ * is often empty, which says nothing either way).
+ *
+ * The score above is loose on purpose: a number counts as in range up to 100 times the sampled span, a text's length and
+ * the column's own pattern (customRegex) are not read, and a fraction scores as well as a whole number in a column of whole
+ * numbers. So a value that moved into a neighbouring column of the same type scores as well as the column's own: a row
+ * missing one field, with every value after it one column left, scored as aligned (landmine "With profiles from 10 sample
+ * values, the realigner does not see a row shifted one column left"). This reading is the finer one, and one unusual value
+ * proves nothing: the realigner moves values only when an arrangement explains several of a row's misses, one of them a
+ * 'miss', and makes no cell worse.
+ */
+export type SampledFit = 'fit' | 'unusual' | 'miss' | 'open';
+
+/** The column's own pattern (customRegex, written by AI from its samples) compiled once, or null when it cannot be used. */
+const customRegexCache = new WeakMap<object, { src: string; re: RegExp | null }>();
+function customRegexOf(profile: ValueProfile): RegExp | null {
+  const src = profile.patterns?.customRegex;
+  if (!src) return null;
+  const hit = customRegexCache.get(profile);
+  if (hit && hit.src === src) return hit.re;
+  let re: RegExp | null = null;
+  // A pattern is written by a model, and it is tested on every cell: one with a repeated group around a repeat ("(a+)+")
+  // can take exponential time on a long value, so such a pattern is not used.
+  const slashed = /^\/(.+)\/([a-z]*)$/.exec(src);
+  const body = slashed ? slashed[1] : src;
+  const flags = slashed ? slashed[2].replace(/[gy]/g, '') : '';
+  if (body.length <= 200 && !hasNestedRepeat(body)) {
+    try { re = new RegExp(body, flags); } catch { re = null; }
+  }
+  customRegexCache.set(profile, { src, re });
+  return re;
+}
+
+/** Whether a pattern repeats a group that itself repeats or alternates ("(a+)+", "(a|b)*", "(\d{3}){2,}"). */
+function hasNestedRepeat(src: string): boolean {
+  const open: boolean[] = [];
+  let inClass = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') { i++; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') { open.push(false); continue; }
+    if (ch === ')') {
+      const inner = open.pop();
+      const next = src[i + 1];
+      const repeated = next === '+' || next === '*' || next === '{';
+      if (inner && repeated) return true;
+      if (open.length && (repeated || inner)) open[open.length - 1] = true;
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || ch === '{' || ch === '|') && open.length) open[open.length - 1] = true;
+  }
+  return false;
+}
+
+/** The longest value the column's pattern is tested on; a longer one gives no evidence either way. */
+const CUSTOM_REGEX_MAX_INPUT = 64;
+
+/** Types a profile's samples allow: its own, whole and fractional numbers together, dates with and without a time. */
+function typeAllowed(vType: PrimaryType, profileType: PrimaryType): boolean {
+  if (profileType === 'mixed' || vType === profileType) return true;
+  if ((vType === 'integer' || vType === 'number') && (profileType === 'integer' || profileType === 'number')) return true;
+  if ((vType === 'date' || vType === 'datetime') && (profileType === 'date' || profileType === 'datetime')) return true;
+  return false;
+}
+
+/**
+ * {@link SampledFit} of a value, from its classification ({@link classifyForScoring}) and its score against the same profile
+ * (scoreClassifiedAgainstProfile), which the caller has worked out already.
+ */
+export function sampledFit(value: unknown, classified: ClassifiedValue | null, profile: ValueProfile, score: number): SampledFit {
+  if (classified === null) return profile.nullRate >= 0.05 ? 'open' : 'unusual';
+  if (score < 0.5) return 'miss';
+  const { type, asString } = classified;
+  if (!typeAllowed(type, profile.primaryType)) return 'miss';
+  const numeric = type === 'number' || type === 'integer';
+  const n = numeric ? Number(asString) : NaN;
+  if (numeric && profile.primaryType === 'integer' && !Number.isInteger(n)) return 'miss';
+  const re = customRegexOf(profile);
+  if (re && asString.length <= CUSTOM_REGEX_MAX_INPUT && !re.test(asString)) return 'miss';
+  if (numeric && profile.numericRange && (n < profile.numericRange.min || n > profile.numericRange.max)) return 'unusual';
+  if (!numeric && profile.lengthRange && (asString.length < profile.lengthRange.min || asString.length > profile.lengthRange.max)) {
+    return 'unusual';
+  }
+  return 'fit';
+}
+
 /**
  * Score a batch of samples against a single profile — how well does this
  * column of values fit the shape this concept is known to take?

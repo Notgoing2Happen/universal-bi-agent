@@ -4,8 +4,8 @@
 // agent sends the hash with each verdict its realigner makes, so the platform can tell its own realigner's verdict from
 // an older copy's.
 export const VENDORED_REALIGNER = {
-  platformCommit: '8846a660547f034874fbf8769bfa94d8b5ced8af',
-  sourceHash: '826bc491b8fd0cde6128662ac5a846bc6d7178fc60a1cf83fc9397f50b4558ec',
+  platformCommit: '174ef7eeaee5813fa641769e6091e987ba3e55ee',
+  sourceHash: '4dc38001ea7c18e48cff7ad0e93a91169cdeeb66a814e2902e7cf2658833707f',
   files: [
     'integrity/normalize-string.ts',
     'integrity/placeholder-values.ts',

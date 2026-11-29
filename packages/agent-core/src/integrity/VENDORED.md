@@ -1,7 +1,7 @@
 # Vendored integrity module — DO NOT hand-edit
 
 These files are a **verbatim copy** of the platform realigner from
-`Universal Intelligence/packages/ai/src/`, taken at platform commit **8846a660**.
+`Universal Intelligence/packages/ai/src/`, taken at platform commit **174ef7ee**.
 `vendored-stamp.ts` names the exact files, the full commit and a hash of their text; the script writes it.
 
 ## Why vendored (not an npm dep)

@@ -8,11 +8,15 @@
  *
  * Algorithm (deterministic, no AI call at runtime):
  *   1. Score the original row against profiles
- *   2. If alignment score ≥ threshold → row is clean, pass through
+ *   2. If alignment score ≥ threshold → row is clean, pass through, unless what the profiles' samples showed finds a shift or
+ *      a swap the score cannot see (sampledShift: values moved into neighbouring columns of the same type)
  *   3. Otherwise try shift candidates (−3..+3 positions)
  *   4. For each shift, build hypothetical realigned row and score it
  *   5. If the best shift score clearly dominates the original → auto-realign
  *   6. Otherwise → quarantine with diagnostic info
+ *
+ * A repaired row never holds a value the source row did not hold in that place or a neighbouring one: a cell a shift has
+ * no value for (the field a row is missing, a value pushed past the last column) is left empty (2026-11-29).
  *
  * Transport-agnostic: works on Record<string, unknown> rows, so the same
  * engine plugs into local-file sync, NangoDriver pass-through, agent
@@ -24,9 +28,11 @@
  */
 import {
   classifyForScoring,
+  sampledFit,
   scoreClassifiedAgainstProfile,
   scoreValueAgainstProfile,
   type ClassifiedValue,
+  type SampledFit,
   type ValueProfile,
 } from './value-profile';
 
@@ -41,14 +47,32 @@ type ValueScorer = (value: unknown, profile: ValueProfile) => number;
  * classification it saves (a cache across rows, keyed by text, cost as much as it saved, measured on the 200,000-row file).
  */
 function rowValueScorer(): ValueScorer {
+  return rowReader().score;
+}
+
+/** One row's scorer ({@link rowValueScorer}) and, from the same classifications, each value's {@link SampledFit}. */
+interface RowReader {
+  score: ValueScorer;
+  fit: (value: unknown, profile: ValueProfile) => SampledFit;
+  classify: (value: unknown) => ClassifiedValue | null;
+}
+function rowReader(): RowReader {
   const memo = new Map<unknown, ClassifiedValue | null>();
-  return (value, profile) => {
+  const classify = (value: unknown): ClassifiedValue | null => {
     let classified = memo.get(value);
     if (classified === undefined) {
       classified = classifyForScoring(value);
       memo.set(value, classified);
     }
-    return scoreClassifiedAgainstProfile(value, classified, profile);
+    return classified;
+  };
+  return {
+    score: (value, profile) => scoreClassifiedAgainstProfile(value, classify(value), profile),
+    fit: (value, profile) => {
+      const classified = classify(value);
+      return sampledFit(value, classified, profile, scoreClassifiedAgainstProfile(value, classified, profile));
+    },
+    classify,
   };
 }
 
@@ -150,12 +174,14 @@ const DEFAULT_OPTIONS: Required<RealignmentOptions> = {
  * Returns the average per-column score across columns that have a profile.
  * Columns without a profile contribute a neutral 0.5 (no signal).
  * Returns per-column diagnostics for any column that scored below 0.3.
+ * `cells`, when given, receives each profiled cell's score at the cell's place in columnOrder.
  */
 function scoreRow(
   row: Record<string, unknown>,
   columnOrder: string[],
   profiles: Record<string, ValueProfile | undefined>,
-  score: ValueScorer = scoreValueAgainstProfile
+  score: ValueScorer = scoreValueAgainstProfile,
+  cells?: Float64Array
 ): { score: number; problems: AlignmentDiagnostic[] } {
   if (columnOrder.length === 0) return { score: 1, problems: [] };
 
@@ -163,11 +189,13 @@ function scoreRow(
   let scored = 0;
   const problems: AlignmentDiagnostic[] = [];
 
-  for (const col of columnOrder) {
+  for (let i = 0; i < columnOrder.length; i++) {
+    const col = columnOrder[i];
     const profile = profiles[col];
     if (!profile) continue; // no signal for this column
     const value = row[col];
     const cellScore = score(value, profile);
+    if (cells) cells[i] = cellScore;
     total += cellScore;
     scored++;
     if (cellScore < 0.3) {
@@ -239,6 +267,8 @@ function scoreShiftedRow(
     let value: unknown;
     if (i < pivot) {
       value = row[columnOrder[i]];
+    } else if (i + shift < pivot) {
+      value = null; // a cell the shift has no value for: see buildShiftedRow
     } else {
       const sourceCol = columnOrder[i + shift];
       value = sourceCol !== undefined ? row[sourceCol] : null;
@@ -247,6 +277,56 @@ function scoreShiftedRow(
     if (total + (m - k - 1) < stopBelow) return total / m;
   }
   return total / m;
+}
+
+/**
+ * Whether a shift puts at least one moved value in a column with a profile (2026-11-29). A shift that only empties cells, or
+ * moves values only into columns no profile reads, shows nothing about where its values belong; once an empty cell could
+ * score better than the misplaced value it replaced, such a shift won, and the value was lost.
+ */
+function placesAJudgedValue(positions: number[], width: number, shift: number, pivot: number): boolean {
+  for (const i of positions) {
+    if (i < pivot) continue;
+    const j = i + shift;
+    if (j >= pivot && j < width) return true;
+  }
+  return false;
+}
+
+/** Scores this close are the same score: a row's cell scores added in another order differ by rounding alone. */
+const SCORE_TIE = 1e-9;
+
+/**
+ * How many of an arrangement's profiled cells read as a 'miss' or as 'unusual' against their samples ({@link sampledFit});
+ * the cells the arrangement empties are not counted.
+ */
+function sampledTally(
+  row: Record<string, unknown>,
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  reader: RowReader,
+  shift: number,
+  pivot: number
+): { strong: number; unusual: number } {
+  let strong = 0;
+  let unusual = 0;
+  for (let i = 0; i < columnOrder.length; i++) {
+    const col = columnOrder[i];
+    const profile = profiles[col];
+    if (!profile) continue;
+    let value: unknown;
+    if (i < pivot) {
+      value = row[col];
+    } else {
+      const j = i + shift;
+      if (j < pivot || j >= columnOrder.length) continue;
+      value = row[columnOrder[j]];
+    }
+    const fit = reader.fit(value, profile);
+    if (fit === 'miss') strong++;
+    else if (fit === 'unusual') unusual++;
+  }
+  return { strong, unusual };
 }
 
 function describeMismatch(value: unknown, profile: ValueProfile): string {
@@ -284,12 +364,17 @@ function describeMismatch(value: unknown, profile: ValueProfile): string {
  * shift=+1 from pivot=P: for columns at positions ≥ P, each receives the
  *   value that was at the NEXT position (i.e., values shift LEFT to recover
  *   from an EXTRA empty field that pushed everything right).
- * shift=−1 from pivot=P: for columns at positions ≥ P, each receives the
+ * shift=−1 from pivot=P: for columns at positions > P, each receives the
  *   value that was at the PREVIOUS position (i.e., values shift RIGHT to
- *   recover from a MISSING field that pulled everything left).
+ *   recover from a MISSING field that pulled everything left), and the
+ *   column at P is left EMPTY: it is the missing field.
  *
- * Columns before the pivot keep their original values. Out-of-range source
- * positions become null.
+ * Columns before the pivot keep their original values. A column the shift has
+ * no value for is null: past the row's end, or (for shift=−k) the k columns
+ * from the pivot. Until 2026-11-29 those k columns took the values of the k
+ * columns before the pivot, so a repaired row held each of those values twice:
+ * on 7 test files with seeded shifts, 561 such copies in 964 rows missing fields,
+ * 164 of those rows repaired exactly (671 once empty).
  */
 function buildShiftedRow(
   row: Record<string, unknown>,
@@ -305,6 +390,10 @@ function buildShiftedRow(
       continue;
     }
     const sourceIdx = i + shift;
+    if (sourceIdx < pivot) {
+      result[columnOrder[i]] = null;
+      continue;
+    }
     const sourceCol = columnOrder[sourceIdx];
     result[columnOrder[i]] = sourceCol !== undefined ? row[sourceCol] : null;
   }
@@ -413,6 +502,192 @@ function searchSwaps(
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** How many of the cells an arrangement moves may still read as odd against their samples, for the check below to take it. */
+const SAMPLED_SHIFT_MAX_LEFT = 1;
+
+/**
+ * A SHIFT THE SCORE CANNOT SEE (2026-11-29). A row whose values moved into neighbouring columns of the same type scores as
+ * aligned. The size-test file's row missing one field after `region` put `SKU-10785` in the store-code column (0.7, a text
+ * in a text column) and `294.68` in a quantity column sampled from 1 to 20 (0.9, inside 100 times the sampled span): the
+ * row missing a field was called aligned and its totals took the moved values, where the same row with a field too many
+ * was repaired (landmine "With profiles from 10 sample values, the realigner does not see a row shifted one column left").
+ *
+ * Such a row is read by what its columns' samples showed ({@link sampledFit}), and only when two or more of its profiled
+ * cells read as odd, one of them a 'miss' (a value of another type, a fraction where every sample was whole, a value the
+ * column's own pattern does not match). It is tried in the arrangements the search below tries (each shift at pivots
+ * around every odd cell) and in the exchange of any two odd cells. An arrangement is taken only when it makes no cell read
+ * worse, explains two odd cells or more (one a 'miss'), at least one of them by a value now in a column where it fits,
+ * leaves at most SAMPLED_SHIFT_MAX_LEFT of the cells it moves odd, and gives no cell a clear mismatch. Of those, the one
+ * that leaves fewest odd cells, explains most, fits most, empties fewest and changes fewest cells is taken.
+ *
+ * One value outside its sample (a big order, a new store, an early customer number) is never enough, and nothing is
+ * quarantined here: a row this does not move stays aligned, as it was. Measured on 8 test files with seeded shifts, swaps,
+ * blanks and placeholders, and profiles from 10 rows: no unperturbed row moved, and 42 test files read as they are, at 10
+ * and 30 sample rows, gave no row this moved that the realigner did not move before.
+ */
+function sampledShift(
+  row: Record<string, unknown>,
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  reader: RowReader,
+  opts: Required<RealignmentOptions>,
+  cells: Float64Array
+): { shift: number; pivot: number; swaps: Array<[string, string]>; realigned: Record<string, unknown>; newScore: number; misses: AlignmentDiagnostic[] } | null {
+  const positions = profiledPositions(columnOrder, profiles);
+  if (positions === null || positions.length < 2) return null;
+  const m = positions.length;
+  // Most rows have no odd cell: they are read with the scores the scoring pass kept, and nothing is built for them.
+  let odd = 0;
+  let strongSeen = 0;
+  for (let k = 0; k < m; k++) {
+    const i = positions[k];
+    const value = row[columnOrder[i]];
+    const fit = sampledFit(value, reader.classify(value), profiles[columnOrder[i]] as ValueProfile, cells[i]);
+    if (fit === 'miss') { odd++; strongSeen++; } else if (fit === 'unusual') odd++;
+  }
+  if (odd < 2 || strongSeen < 1) return null;
+
+  const before: SampledFit[] = new Array(m);
+  const oddCells: number[] = [];
+  const pivots = new Set<number>([0]);
+  for (let k = 0; k < m; k++) {
+    const i = positions[k];
+    const value = row[columnOrder[i]];
+    before[k] = sampledFit(value, reader.classify(value), profiles[columnOrder[i]] as ValueProfile, cells[i]);
+    if (before[k] === 'miss' || before[k] === 'unusual') {
+      oddCells.push(k);
+      // A shift starts at or just before a cell it moved; an earlier odd value may be one that is only unusual, so the
+      // pivots tried are those around EVERY odd cell, not the first one only.
+      for (let p = Math.max(0, i - 2); p <= Math.min(columnOrder.length - 1, i + 1); p++) pivots.add(p);
+    }
+  }
+
+  type Arrangement = { shift: number; pivot: number; swap: [number, number] | null };
+  type Reading = { strongLeft: number; left: number; explained: number; fits: number; vacated: number; changed: number };
+  /** How an arrangement reads against the samples, or null when it is not taken (see the doc comment above). */
+  const read = (a: Arrangement): Reading | null => {
+    let strongLeft = 0;
+    let left = 0;
+    let leftMoved = 0;
+    let explained = 0;
+    let strongExplained = 0;
+    let fixed = 0;
+    let fits = 0;
+    let vacated = 0;
+    let total = 0;
+    let n = 0;
+    for (let k = 0; k < m; k++) {
+      const i = positions[k];
+      const col = columnOrder[i];
+      const profile = profiles[col] as ValueProfile;
+      const was = before[k];
+      // A cell the arrangement moves a value into (a shift from its pivot on, or one of the two cells a swap exchanges).
+      const moved = a.swap ? k === a.swap[0] || k === a.swap[1] : i >= a.pivot;
+      let value: unknown;
+      if (a.swap) {
+        value = k === a.swap[0] ? row[columnOrder[positions[a.swap[1]]]] : k === a.swap[1] ? row[columnOrder[positions[a.swap[0]]]] : row[col];
+      } else if (i < a.pivot) {
+        value = row[col];
+      } else {
+        const j = i + a.shift;
+        if (j < a.pivot || j >= columnOrder.length) {
+          // A cell the arrangement has no value for: the field the row is missing, or a value pushed past the end.
+          vacated++;
+          if (was === 'miss' || was === 'unusual') { explained++; if (was === 'miss') strongExplained++; }
+          continue;
+        }
+        value = row[columnOrder[j]];
+      }
+      const cell = reader.score(value, profile);
+      if (cell < 0.2) return null;
+      total += cell;
+      n++;
+      const now = reader.fit(value, profile);
+      // No cell may read worse than it did: a fit stays a fit, an unusual value does not become a miss, and a value is not
+      // traded for an empty cell.
+      if ((now === 'miss' && was !== 'miss') || (now === 'unusual' && (was === 'fit' || was === 'open')) || (now === 'open' && was === 'fit')) {
+        return null;
+      }
+      if (now === 'fit') {
+        fits++;
+        if (was === 'miss' || was === 'unusual') { fixed++; explained++; if (was === 'miss') strongExplained++; }
+      } else if (now === 'miss') { left++; strongLeft++; if (moved) leftMoved++; }
+      else if (now === 'unusual') { left++; if (moved) leftMoved++; }
+    }
+    // The cells the arrangement moves must read as fits but for SAMPLED_SHIFT_MAX_LEFT; an odd cell it leaves where it was
+    // says nothing about it (the size-test file's first 1,000 transaction numbers all sit below the sampled range).
+    if (fixed < 1 || explained < 2 || strongExplained < 1 || leftMoved > SAMPLED_SHIFT_MAX_LEFT) return null;
+    if (n === 0 || total / n < opts.alignedThreshold) return null;
+    return { strongLeft, left, explained, fits, vacated, changed: a.swap ? 2 : columnOrder.length - a.pivot };
+  };
+  const beats = (t: Reading, b: Reading): boolean =>
+    t.strongLeft !== b.strongLeft ? t.strongLeft < b.strongLeft
+      : t.left !== b.left ? t.left < b.left
+        : t.explained !== b.explained ? t.explained > b.explained
+          : t.fits !== b.fits ? t.fits > b.fits
+            : t.vacated !== b.vacated ? t.vacated < b.vacated
+              : t.changed < b.changed;
+
+  const top: { arrangement: Arrangement | null; reading: Reading | null } = { arrangement: null, reading: null };
+  const consider = (a: Arrangement) => {
+    const reading = read(a);
+    if (reading && (!top.reading || beats(reading, top.reading))) { top.arrangement = a; top.reading = reading; }
+  };
+  for (const pivot of pivots) {
+    for (let s = 1; s <= opts.maxShift; s++) {
+      for (const shift of [-s, s]) consider({ shift, pivot, swap: null });
+    }
+  }
+  // Two odd cells exchanged: a swap is explained by changing those two alone.
+  for (let x = 0; x < oddCells.length; x++) {
+    for (let y = x + 1; y < oddCells.length; y++) consider({ shift: 0, pivot: 0, swap: [oddCells[x], oddCells[y]] });
+  }
+  const chosen = top.arrangement;
+  if (!chosen) return null;
+
+  let realigned: Record<string, unknown>;
+  let swaps: Array<[string, string]> = [];
+  if (chosen.swap) {
+    swaps = [[columnOrder[positions[chosen.swap[0]]], columnOrder[positions[chosen.swap[1]]]]];
+    realigned = applySwaps(row, swaps);
+  } else {
+    realigned = buildShiftedRow(row, columnOrder, chosen.shift, chosen.pivot);
+  }
+  const misses: AlignmentDiagnostic[] = oddCells.map((k) => {
+    const col = columnOrder[positions[k]];
+    const profile = profiles[col] as ValueProfile;
+    return { column: col, value: row[col], score: reader.score(row[col], profile), reason: describeSampledMiss(row[col], profile) };
+  });
+  return {
+    shift: chosen.shift,
+    pivot: chosen.pivot,
+    swaps,
+    realigned,
+    newScore: scoreRow(realigned, columnOrder, profiles, reader.score).score,
+    misses,
+  };
+}
+
+/** Why a value is odd against its column's samples, in words for the diagnostics. */
+function describeSampledMiss(value: unknown, profile: ValueProfile): string {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return 'empty, in a column its samples always filled';
+  }
+  const text = String(value).slice(0, 60);
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (profile.numericRange && Number.isFinite(n) && String(value).trim() !== '') {
+    const { min, max } = profile.numericRange;
+    if (profile.primaryType === 'integer' && !Number.isInteger(n)) return `${text} is not a whole number, where every sample was`;
+    if (n < min || n > max) return `${text} is outside the sampled range ${min} to ${max}`;
+  }
+  if (profile.patterns?.customRegex) return `"${text}" does not match the column's pattern ${profile.patterns.customRegex}`;
+  if (profile.lengthRange) return `"${text}" is ${text.length} characters, where the samples were ${profile.lengthRange.min} to ${profile.lengthRange.max}`;
+  return describeMismatch(value, profile);
+}
+
+/** The row being checked: each profiled cell's score, by its place in columnOrder. One buffer, reused row after row. */
+let cellBuffer = new Float64Array(64);
+
 /**
  * Check a row's alignment against column profiles and propose a fix if needed.
  *
@@ -425,11 +700,13 @@ export function checkRowAlignment(
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const { row, columnOrder, profiles } = input;
 
-  // One scorer for this row: each of its values is classified once (rowValueScorer), for every score below.
-  const score = rowValueScorer();
+  // One scorer for this row: each of its values is classified once (rowReader), for every score below.
+  const reader = rowReader();
+  const score = reader.score;
 
-  // 1. Score the original row
-  const original = scoreRow(row, columnOrder, profiles, score);
+  // 1. Score the original row (each cell's score kept, for the check of a row that scores as aligned)
+  if (cellBuffer.length < columnOrder.length) cellBuffer = new Float64Array(columnOrder.length * 2);
+  const original = scoreRow(row, columnOrder, profiles, score, cellBuffer);
 
   // Aligned check uses BOTH a healthy mean score AND a critical-column floor.
   // Without the floor, a row with a few profile-broken cells gets drowned out
@@ -442,6 +719,20 @@ export function checkRowAlignment(
   // returns a "clear mismatch" — typically enum violation or wrong type.
   const hasCriticallyBrokenColumn = original.problems.some((p) => p.score < 0.2);
   if (original.score >= opts.alignedThreshold && !hasCriticallyBrokenColumn) {
+    // The score cannot see values that moved into neighbouring columns of the same type; the samples can (sampledShift).
+    const moved = sampledShift(row, columnOrder, profiles, reader, opts, cellBuffer);
+    if (moved) {
+      return {
+        kind: 'realigned',
+        shift: moved.shift,
+        pivot: moved.pivot,
+        transformation: { shift: moved.shift, pivot: moved.pivot, swaps: moved.swaps },
+        originalScore: original.score,
+        newScore: moved.newScore,
+        realigned: moved.realigned,
+        diagnostics: moved.misses,
+      };
+    }
     return { kind: 'aligned', score: original.score };
   }
 
@@ -468,18 +759,63 @@ export function checkRowAlignment(
   let bestScore = original.score;
   let bestRow: Record<string, unknown> | null = null;
   let bestSwaps: Array<[string, string]> = [];
+  let bestTally: { strong: number; unusual: number } | null = null;
+  // The best score any shift reached. Whether a row is moved is decided by it; which of two shifts within `near` of each
+  // other is taken is decided by the samples (below).
+  let reached = original.score;
 
   // Each candidate is scored without being built (scoreShiftedRow); only the winner is built, after the search. A shift is
   // never 0 here, so a winner always has bestShift !== 0, and the row built from it is the candidate that won.
+  const judged = profiledPositions(columnOrder, profiles);
+  // Half of one cell's score, as a share of the row's: what trading an empty cell for a misplaced value can change.
+  const near = judged !== null && judged.length > 0 ? 0.5 / judged.length : SCORE_TIE;
   for (const pivot of candidatePivots) {
     for (let s = 1; s <= opts.maxShift; s++) {
       for (const shift of [-s, s]) {
-        const shiftedScore = scoreShiftedRow(row, columnOrder, profiles, shift, pivot, score, bestScore);
-        if (shiftedScore > bestScore) {
+        if (judged !== null && !placesAJudgedValue(judged, columnOrder.length, shift, pivot)) continue;
+        // Once a shift is the best so far, one within `near` of it is scored to the end (see scoreShiftedRow's `beat`).
+        const shiftedScore = scoreShiftedRow(row, columnOrder, profiles, shift, pivot, score, bestShift !== 0 ? bestScore - near : bestScore);
+        if (shiftedScore > reached) reached = shiftedScore;
+        if (bestShift === 0) {
+          if (shiftedScore > bestScore + SCORE_TIE) {
+            bestScore = shiftedScore;
+            bestShift = shift;
+            bestPivot = pivot;
+            bestSwaps = [];
+            bestTally = null;
+          }
+          continue;
+        }
+        if (shiftedScore > bestScore + near + SCORE_TIE) {
           bestScore = shiftedScore;
           bestShift = shift;
           bestPivot = pivot;
           bestSwaps = [];
+          bestTally = null;
+          continue;
+        }
+        if (shiftedScore < bestScore - near - SCORE_TIE) continue;
+        // Two shifts the score cannot tell apart by more than half a cell (2026-11-29). An empty cell scores as an empty cell
+        // wherever it is, and lower than a misplaced value of the right type, so a row missing a field scores about the same
+        // repaired at its own place or a column off. The samples decide, then the score, then the shift that empties or
+        // drops the right cell.
+        const mine = sampledTally(row, columnOrder, profiles, reader, shift, pivot);
+        const theirs: { strong: number; unusual: number } = bestTally ?? sampledTally(row, columnOrder, profiles, reader, bestShift, bestPivot);
+        bestTally = theirs;
+        const wins = mine.strong !== theirs.strong ? mine.strong < theirs.strong
+          : mine.unusual !== theirs.unusual ? mine.unusual < theirs.unusual
+            : Math.abs(shiftedScore - bestScore) > SCORE_TIE ? shiftedScore > bestScore
+              : Math.sign(shift) !== Math.sign(bestShift) || pivot === bestPivot ? Math.abs(shift) < Math.abs(bestShift)
+                // A missing field empties the cell at the pivot: the later pivot empties the cell that held the moved value,
+                // not a cell before it. An extra field drops the value at the pivot: the earlier pivot drops the extra
+                // value, not a true one after it.
+                : shift < 0 ? pivot > bestPivot : pivot < bestPivot;
+        if (wins) {
+          bestScore = shiftedScore;
+          bestShift = shift;
+          bestPivot = pivot;
+          bestSwaps = [];
+          bestTally = mine;
         }
       }
     }
@@ -512,9 +848,11 @@ export function checkRowAlignment(
       bestSwaps = swapResult.swaps;
     }
   }
+  if (bestScore > reached) reached = bestScore;
 
-  // 3. Decide whether to auto-realign or quarantine
-  const improvement = bestScore - original.score;
+  // 3. Decide whether to auto-realign or quarantine, by the best score reached: the shift the samples chose is within
+  // half a cell of it.
+  const improvement = reached - original.score;
   const hasTransformation = bestShift !== 0 || bestSwaps.length > 0;
 
   // A transformation that specifically fixes ALL critically-broken columns
@@ -530,7 +868,7 @@ export function checkRowAlignment(
   const meetsImprovement =
     improvement >= opts.improvementThreshold || (criticalsFixed && improvement >= 0.05);
 
-  if (hasTransformation && bestScore >= opts.applyThreshold && meetsImprovement) {
+  if (hasTransformation && reached >= opts.applyThreshold && meetsImprovement) {
     const realigned = bestRow || buildShiftedRow(row, columnOrder, bestShift, bestPivot);
     return {
       kind: 'realigned',
