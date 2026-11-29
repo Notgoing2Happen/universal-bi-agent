@@ -144,7 +144,7 @@ jobs:
           cd apps/desktop/src-tauri
           node -e "const f='tauri.conf.json'; const c=JSON.parse(require('fs').readFileSync(f,'utf8')); c.version='$VERSION'; require('fs').writeFileSync(f, JSON.stringify(c, null, 2)+'\n');"
           cat tauri.conf.json | head -5
-          # 2. sidecar/version.mjs (Node SEA sidecar runtime — /health, /api/agent/register, event.ready)
+          # 2. sidecar/version.mjs (Node SEA sidecar runtime — /health, the X-Agent-Version header on every connect and poll, event.ready)
           cd ../sidecar
           node -e "const f='version.mjs'; const src=require('fs').readFileSync(f,'utf8'); const next=src.replace(/AGENT_VERSION\s*=\s*'[^']*'/, \"AGENT_VERSION = '$VERSION'\"); require('fs').writeFileSync(f, next);"
           tail -2 version.mjs

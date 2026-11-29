@@ -53,10 +53,9 @@ import {
   uploadFile,
   getCachedConcepts,
   cacheConcepts,
-  isDuckdbAvailable,
   acquireInBackground,
-  nativeEngineAllowed,
   deliverResult,
+  agentInfoHeaders,
 } from '@universal-bi/agent-core';
 
 // Wire up watcher events to IPC so they reach the Tauri UI
@@ -352,48 +351,10 @@ const QUERY_SERVER_PORT = 9322;
 // Start query server automatically — platform can reach it at localhost:9322
 startQueryServer(QUERY_SERVER_PORT).then(() => {
   console.error(`[Sidecar] Query server started on port ${QUERY_SERVER_PORT}`);
-
-  // Register the query server URL with the platform so Cube.js knows where to reach us
-  const config = loadConfig();
-  if (config.platformUrl && config.apiKey) {
-    fetch(`${config.platformUrl}/api/agent/register`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        queryServerUrl: `http://localhost:${QUERY_SERVER_PORT}`,
-        // Phase 1 follow-up (2026-06-07): was hardcoded '0.1.19' from
-        // commit 8855a6f (2026-01-19) and never bumped across 14 releases —
-        // the user's reported "platform shows v0.1.19 forever" bug.
-        // Reads from the canonical sidecar/version.mjs which CI rewrites
-        // from the pushed git tag at build time. Class-shape fix: ONE
-        // version source, every reader imports from it.
-        agentVersion: AGENT_VERSION,
-        // Phase 1 agent aggregation pushdown capability advertisement.
-        // Informational for the platform today (the driver learns capability
-        // from the per-query response envelope); stored for future pre-flight
-        // gating. Bump pushdownContractVersion only on a wire-breaking change.
-        capabilities: {
-          supportsPushdown: true,
-          pushdownContractVersion: 1,
-          supportsChunkedResponse: true,
-          // contractVersion-2 (neutral query-spec) support — honestly reflects
-          // whether a DuckDB binary is currently present (lazy-acquired). The
-          // platform should only send a v2 querySpec when supportsDuckdb is true.
-          supportsDuckdb: isDuckdbAvailable(),
-          // Whether the agent is permitted to lazily acquire DuckDB if absent
-          // (allowNativeEngine policy). Lets the platform know a cube may become
-          // DuckDB-capable shortly after first use even if it isn't yet.
-          canAcquireDuckdb: nativeEngineAllowed(loadConfig()),
-          querySpecContractVersion: 2,
-        },
-      }),
-    }).catch(err => {
-      console.error('[Sidecar] Failed to register query server with platform:', err.message);
-    });
-  }
+  // No registration (2026-11-29, v0.1.61). This agent's version and capabilities go with the event stream's connect and
+  // every poll (agentInfoHeaders, packages/agent-core/src/agent-info.ts), the requests the platform already records as the
+  // agent being alive. The one POST /api/agent/register sent here before was read by nothing on the platform, and when it
+  // failed right after an install it was never sent again.
 }).catch(err => {
   console.error('[Sidecar] Query server failed to start:', err.message);
 });
@@ -663,6 +624,8 @@ async function startQuerySseStream() {
         headers: {
           'Authorization': `Bearer ${config.apiKey}`,
           'Accept': 'text/event-stream',
+          // Its version and capabilities, read fresh on every connect (packages/agent-core/src/agent-info.ts).
+          ...agentInfoHeaders(loadConfig()),
         },
         signal: abortCtrl.signal,
         // Note: NO AbortSignal.timeout — this is a long-lived stream.
@@ -769,7 +732,8 @@ async function startQueryPolling() {
   while (queryRelayActive) {
     try {
       const res = await fetch(`${config.platformUrl}/api/agent/queries`, {
-        headers: { 'Authorization': `Bearer ${config.apiKey}` },
+        // Its version and capabilities, read fresh on every poll (packages/agent-core/src/agent-info.ts).
+        headers: { 'Authorization': `Bearer ${config.apiKey}`, ...agentInfoHeaders(loadConfig()) },
         signal: AbortSignal.timeout(10000),
       });
 
