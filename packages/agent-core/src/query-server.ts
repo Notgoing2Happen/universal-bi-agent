@@ -351,6 +351,18 @@ function normalizeRowColumns(rows: Record<string, unknown>[]): Record<string, un
  * FileTooLargeError if the file exceeds the configured maxFileSize cap.
  * The HTTP handler catches it and returns 413 with a clear message.
  */
+/**
+ * A file's parsed rows through the parse cache, refused from the file's size alone when it is over the load-whole line
+ * (2026-11-29). The cache hashes the whole file before it loads it (its key is the content hash), and the size check ran
+ * in the loader, after that hash: so a raw read of the 628 MB size-test file read all of it before its 413, and while the
+ * large-file check ran it took 157.8 s (one 64 KB piece per turn of the event loop), well past the relay's 30 s. The
+ * platform then saw "Agent query timed out" instead of the refusal that sends a question to the agent's engine.
+ */
+async function getParsedRows(filePath: string, precomputedSha?: string): Promise<{ rows: Record<string, unknown>[]; cacheHit: boolean; sha256?: string }> {
+  enforceFileSizeCap(filePath);
+  return getOrLoadParsedRows(filePath, loadFileData, precomputedSha);
+}
+
 async function loadFileData(filePath: string): Promise<Record<string, unknown>[]> {
   enforceFileSizeCap(filePath);
   const ext = path.extname(filePath).toLowerCase();
@@ -961,8 +973,11 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                   data: [], totalRows: -1, columns: [], aggregationApplied: false, agentVersion: getAgentVersion(),
                   pushdownContractVersion: ver,
                   _diag: {
-                    largeFile: true, fileBytes, fileSig: sig, engine: engineName, selfVerifySource: 'file-stream',
+                    largeFile: true, fileBytes, fileSig: sig, engine: engineName, selfVerifySource: fpLargeCheck.source || 'file-stream',
                     selfVerifyPending: true, selfVerifyChecked: false, selfVerifyFilters: true, svRowsChecked: fpLargeCheck.progress.rowsChecked,
+                    // This agent counts the plain values of a counted typed column (v0.1.59): the platform asks it such a
+                    // count only when its reply says so.
+                    ...(query.querySpec?.typedCountColumns?.length ? { typedCountCensus: true } : {}),
                     svCheckStartedAt: fpLargeCheck.progress.startedAt, realignerSourceHash: VENDORED_REALIGNER.sourceHash,
                     ...(query.querySpec?.selfVerifyShapeSig ? { selfVerifyShapeSig: query.querySpec.selfVerifyShapeSig } : {}),
                   },
@@ -1003,7 +1018,13 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                 // The check of a file the engine does not hold: still running (pending, how far it has got),
                 // or how it ended. A pending reply's rows are DuckDB's, unverified; the platform waits or asks again.
                 if (fpLargeCheck) {
-                  diag.selfVerifySource = 'file-stream';
+                  // 'file-reference': checked against the figures an earlier pass over this file version kept (v0.1.59).
+                  diag.selfVerifySource = fpLargeCheck.source || 'file-stream';
+                  if (query.querySpec?.typedCountColumns?.length) {
+                    diag.typedCountCensus = true;
+                    // -1: not known (a counted column with no profile); the platform gives the count only on 0.
+                    if (fpLargeCheck.typedCountDirty !== undefined) diag.typedCountDirty = fpLargeCheck.typedCountDirty === null ? -1 : fpLargeCheck.typedCountDirty;
+                  }
                   // This agent's check applies the question's filters to its reference total (v0.1.57): the platform asks
                   // it filtered questions only when its reply says so.
                   diag.selfVerifyFilters = true;
@@ -1162,7 +1183,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
           // arrays/objects and never mutate it in place. Keep it that way.
           // `fastPathSha` is set only when the sub-cap engine fast path hashed this file and then
           // missed → reuse it so we don't read+hash a 2nd time (loader still reads current bytes).
-          const loaded = await getOrLoadParsedRows(filePath, loadFileData, fastPathSha || undefined);
+          const loaded = await getParsedRows(filePath, fastPathSha || undefined);
           let rows = loaded.rows;
           const cacheHit = loaded.cacheHit;
           const totalRows = rows.length;
@@ -1490,7 +1511,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
             return;
           }
 
-          const { rows } = await getOrLoadParsedRows(filePath, loadFileData);
+          const { rows } = await getParsedRows(filePath);
 
           // Find the sample row
           const sampleNameLower = params.sampleName.toLowerCase();
@@ -1575,7 +1596,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
             return;
           }
 
-          const { rows } = await getOrLoadParsedRows(filePath, loadFileData);
+          const { rows } = await getParsedRows(filePath);
           const columns = inferColumns(rows);
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
