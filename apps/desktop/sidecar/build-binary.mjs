@@ -16,9 +16,10 @@
  */
 
 import { execSync } from 'child_process';
-import { copyFileSync, mkdirSync, existsSync, chmodSync, statSync } from 'fs';
+import { copyFileSync, mkdirSync, existsSync, chmodSync, statSync, openSync, readSync, closeSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { targetOf, runtimeOf, executableCpus, mismatch } from './binary-cpu.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const desktopDir = resolve(__dirname, '..');
@@ -47,6 +48,19 @@ function getTargetTriple() {
 
 const isWindows = process.platform === 'win32';
 const targetTriple = getTargetTriple();
+
+// The sidecar's runtime is THIS Node binary (step 3), so it runs only on this machine's system and CPU. A build for another
+// one is refused before it starts: the macOS Intel job ran on an Apple Silicon runner from 2026-04-24, and every Intel image
+// to v0.1.55 shipped an arm64 sidecar an Intel Mac cannot run (binary-cpu.mjs).
+const target = targetOf(targetTriple);
+const runtime = runtimeOf();
+if (target.os !== runtime.os || target.cpu !== runtime.cpu) {
+  console.error(
+    `ERROR: the sidecar for ${targetTriple} must be built by a ${target.os} ${target.cpu} Node, because that Node becomes ` +
+    `its runtime; this one is ${runtime.os} ${runtime.cpu} (${process.execPath}). Build it on a ${target.cpu} machine.`,
+  );
+  process.exit(1);
+}
 const ext = targetTriple.includes('windows') ? '.exe' : '';
 
 console.log(`Building sidecar binary for: ${targetTriple}`);
@@ -122,6 +136,19 @@ if (!stat) {
   console.error(`ERROR: Binary not found at ${outputPath}`);
   process.exit(1);
 }
+
+// The binary built, read back: its header names the CPU it runs on.
+const head = Buffer.alloc(4096);
+const fd = openSync(outputPath, 'r');
+const headBytes = readSync(fd, head, 0, head.length, 0);
+closeSync(fd);
+const built = executableCpus(head.subarray(0, headBytes));
+const wrong = mismatch(built, target);
+if (wrong) {
+  console.error(`ERROR: the sidecar built at ${outputPath} does not run on ${targetTriple}: ${wrong}.`);
+  process.exit(1);
+}
+console.log(`  Runs on: ${built.os} ${built.cpus.join(', ')} (${built.format} header)`);
 
 const size = (statSync(outputPath).size / 1024 / 1024).toFixed(1);
 console.log(`\nSidecar binary built successfully!`);

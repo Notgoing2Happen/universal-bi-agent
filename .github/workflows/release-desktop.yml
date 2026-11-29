@@ -20,6 +20,11 @@ on:
         description: 'Release tag (e.g. v0.1.0)'
         required: true
         default: 'v0.1.0'
+      publish:
+        description: 'Create the GitHub Release and upload to it. Off: build and check every platform, keep the files as workflow artifacts, and release nothing (a check before tagging).'
+        type: boolean
+        required: false
+        default: true
 
 env:
   # PINNED PATCH (not just a major): sidecar/build-binary.mjs embeds the runner's
@@ -35,6 +40,8 @@ env:
 jobs:
   create-release:
     name: Create GitHub Release
+    # A tag always releases; a manual run releases unless `publish` is off (a build-only check).
+    if: ${{ github.event_name == 'push' || inputs.publish }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,6 +86,8 @@ jobs:
   build-tauri:
     name: Build ${{ matrix.platform.name }}
     needs: create-release
+    # Runs after the release is created, or without one in a build-only check (create-release skipped).
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     permissions:
       contents: write
     strategy:
@@ -94,7 +103,14 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: msi,nsis
           - name: macOS Intel
-            runner: macos-14
+            # An INTEL runner, because the sidecar's runtime is the runner's own Node (sidecar/build-binary.mjs copies
+            # process.execPath, and now refuses a target of another CPU). From 2026-04-24 this job ran on macos-14, an
+            # Apple Silicon machine, and every Intel image to v0.1.55 shipped an arm64 sidecar an Intel Mac cannot run.
+            # macos-14 was retired on 2026-11-02 ("The configuration 'macos-14-arm64-us-default' is not supported"), so
+            # v0.1.56 to v0.1.59 had no Intel build at all. macos-15-intel is GitHub's last Intel image, supported until
+            # the macOS 15 image is retired in autumn 2027; after that this job needs an x64 Node run under Rosetta on an
+            # Apple Silicon runner (actions/setup-node's `architecture: x64`).
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             bundles: dmg
           - name: macOS Apple Silicon
@@ -121,7 +137,7 @@ jobs:
       # and stale agentVersion='0.1.19' in main.mjs that lasted 14 releases.
       - name: Set version from tag
         run: |
-          TAG="${{ needs.create-release.outputs.tag }}"
+          TAG="${{ needs.create-release.outputs.tag || inputs.tag }}"
           VERSION="${TAG#v}"
           echo "Setting version to $VERSION"
           # 1. tauri.conf.json (binary installer metadata + Tauri runtime app.getVersion())
@@ -194,10 +210,27 @@ jobs:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: --target ${{ matrix.platform.target }} --bundles ${{ matrix.platform.bundles }}
 
+      # The artifact, not the build's word for it: every copy of the sidecar in the bundle runs on the target's CPU.
+      - name: Check the bundled sidecar's CPU
+        working-directory: apps/desktop
+        run: node sidecar/check-bundle.mjs --target ${{ matrix.platform.target }}
+
+      # A build-only check (no release): keep the installers for a look, a week.
+      - name: Keep the build
+        if: ${{ needs.create-release.result == 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: universal-bi-agent-${{ matrix.platform.target }}
+          path: apps/desktop/src-tauri/target/${{ matrix.platform.target }}/release/bundle/
+          if-no-files-found: error
+          retention-days: 7
+
   # Update release once all builds complete
   finalize-release:
     name: Finalize Release
     needs: [create-release, build-tauri]
+    # Only a release, and only when every platform built (a failed or cancelled build skips it, as before).
+    if: ${{ needs.create-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
