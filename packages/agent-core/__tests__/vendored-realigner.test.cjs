@@ -9,7 +9,8 @@
  *   1. The stamp is this copy: its files are what the realigner imports here, and its hash is their text's.
  *   2. A number scores as the text it was written as (the platform's 2026-11-25 fix).
  *   3. The size-test file's first 1,000 rows, parsed as the agent's check parses them (numbers as numbers), with the profiles
- *      the platform built for that file: every row aligned. A row shifted one column right is still caught and repaired.
+ *      the platform built for that file: every row aligned. A row shifted one column right is still caught and repaired, and
+ *      one shifted one column left is too (platform 2026-11-29), with the missing value left empty.
  *
  * Run: node __tests__/vendored-realigner.test.cjs   (after `npm run build`)
  */
@@ -83,6 +84,23 @@ const FIXTURES = path.join(__dirname, 'fixtures');
     assert.strictEqual(out.rows[1][c], good[c], `${c} is back in its column`);
   }
   ok('a row shifted one column right is caught and its values put back');
+
+  // One value missing after region: everything from store_code on slides one column LEFT, and the row ends one short. Until
+  // platform commit 2026-11-29 this row was called aligned (every moved value is of its new column's type), and its totals
+  // took the moved values; the agent's check then passed a file holding it.
+  const missing = {
+    ...good, store_code: good.product_sku, product_sku: good.customer_id, customer_id: good.quantity,
+    quantity: good.unit_price, unit_price: good.payment_status, payment_status: '',
+  };
+  const left = checkRowAlignment({ row: missing, columnOrder: order, profiles });
+  assert.strictEqual(left.kind, 'realigned', `the row missing its store code reads as ${left.kind}`);
+  assert.strictEqual(left.realigned.store_code, null, 'the missing store code is left empty, not filled with a copy');
+  for (const c of ['product_sku', 'customer_id', 'quantity', 'unit_price', 'payment_status']) {
+    assert.strictEqual(left.realigned[c], good[c], `${c} is back in its column`);
+  }
+  const check = realignRows([{ ...rows[0] }, { ...missing }], order, profiles, { quarantineMode: 'keep', exampleCap: 3 }).summary;
+  assert.strictEqual(check.realigned, 1, 'so the agent\'s check of a file holding it is not clean, and its raw totals are not given');
+  ok('a row shifted one column left is caught: the missing store code empty, every value after it back in its column');
 
   console.log(`\n${pass} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
