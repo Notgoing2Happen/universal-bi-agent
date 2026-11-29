@@ -137,3 +137,13 @@ export { getOrLoadParsedRows, invalidateFileCache } from './file-cache';
 
 // Relay result delivery: a failed post is sent again, never replaced by its own error (2026-11-29)
 export { deliverResult, DEFAULT_DELIVERY_WAITS_MS } from './relay-delivery';
+
+// What the agent says about itself on every connect and poll (2026-11-29, v0.1.61)
+export {
+  agentInfoHeaders,
+  agentCapabilities,
+  AGENT_VERSION_HEADER,
+  AGENT_CAPABILITIES_HEADER,
+  __resetAgentInfoForTests,
+} from './agent-info';
+export type { AgentCapabilities } from './agent-info';
