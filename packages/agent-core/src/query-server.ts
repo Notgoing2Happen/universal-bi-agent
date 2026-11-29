@@ -38,6 +38,8 @@ import {
 import { getAgentVersion } from './version';
 import { loadWholeLimit, describeLoadWholeLimit } from './load-limit';
 import { selfVerifyLargeFile, usesFileStreamCheck, type LargeFileCheckResult } from './large-file-check';
+// Which realigner made this agent's verdicts: a hash of the platform files it copied (see integrity/VENDORED.md).
+import { VENDORED_REALIGNER } from './integrity/vendored-stamp';
 
 // Phase 0 (2026-06-07): file-size cap to prevent silent OOM crashes when
 // the sidecar tries to read a file larger than its heap budget. Reads
@@ -961,7 +963,7 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                   _diag: {
                     largeFile: true, fileBytes, fileSig: sig, engine: engineName, selfVerifySource: 'file-stream',
                     selfVerifyPending: true, selfVerifyChecked: false, selfVerifyFilters: true, svRowsChecked: fpLargeCheck.progress.rowsChecked,
-                    svCheckStartedAt: fpLargeCheck.progress.startedAt,
+                    svCheckStartedAt: fpLargeCheck.progress.startedAt, realignerSourceHash: VENDORED_REALIGNER.sourceHash,
                     ...(query.querySpec?.selfVerifyShapeSig ? { selfVerifyShapeSig: query.querySpec.selfVerifyShapeSig } : {}),
                   },
                 });
@@ -985,6 +987,8 @@ export function startQueryServer(port: number = 9322): Promise<void> {
                 // Self-verify flags (the platform serve gate's self-verify branch reads these).
                 // checked:false (incomplete stream / >cap) → flags stay false → no proof, never wrong.
                 if (fpSelfVerify) {
+                  // The platform can compare this with its own realigner's hash: a verdict from another copy is not its verdict.
+                  diag.realignerSourceHash = VENDORED_REALIGNER.sourceHash;
                   diag.selfVerifyChecked = fpSelfVerify.checked;
                   diag.realignmentClean = fpSelfVerify.realignmentClean;
                   diag.aggregateSelfVerified = fpSelfVerify.aggregateSelfVerified;
