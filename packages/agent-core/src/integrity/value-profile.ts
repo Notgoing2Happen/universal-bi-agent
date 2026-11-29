@@ -18,6 +18,8 @@
  */
 import { z } from 'zod';
 import { probeInvisibleCharRate } from './normalize-string';
+import { recordedUnit } from '../mapping/source-unit';
+import { isPlaceholderValue } from './placeholder-values';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -191,6 +193,19 @@ export interface ValueProfile {
    * agnostic on shape detection (UUID/email patterns are universal).
    */
   fkCandidate?: FkCandidate;
+
+  /**
+   * Detected currency/unit token for a MEASURE column (0.21 Slice A, gated by
+   * MEASURE_UNIT_DETECTION_ENABLED). Deterministic — read from the currency
+   * symbol / ISO code carried in sample text ("$1,200" → "usd", "€980" → "eur").
+   * ISO 4217 lowercase, or a unit token. Used ONLY so the MCP fan-out can
+   * DISCLOSE when a measure is summed across sources with different units —
+   * never to convert. Absent when no unit marker is in the values (e.g. bare
+   * numbers, or currency tracked in a separate column) or when the flag is off.
+   */
+  detectedUnit?: string;
+  /** Fraction of non-null samples carrying the dominant detected unit (0..1). */
+  unitConfidence?: number;
 }
 
 /**
@@ -279,6 +294,8 @@ export const ValueProfileSchema: z.ZodType<ValueProfile> = z.object({
       reasoning: z.string(),
     })
     .optional(),
+  detectedUnit: z.string().optional(),
+  unitConfidence: z.number().min(0).max(1).optional(),
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -291,7 +308,16 @@ const RE_DATE_DMY = /^\d{1,2}-[A-Za-z]{3,}-\d{2,4}$/;
 const RE_DATETIME_ISO = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?/;
 const RE_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const RE_CURRENCY = /^[$€£¥]?\s?-?\d{1,3}(,\d{3})*(\.\d+)?(\s?(USD|EUR|GBP|JPY|CAD|AUD))?$/i;
+// An amount: digits either grouped by commas or not grouped at all ("1,234.56" and "1234.56 USD" both, as the field's own doc says).
+// It required commas past three digits until 2026-11-25, so "12500.00" was not an amount while "45.00" was: one column's values
+// scored differently by how many digits they have.
+const RE_CURRENCY = /^[$€£¥]?\s?-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?(\s?(USD|EUR|GBP|JPY|CAD|AUD))?$/i;
+// 0.21 Slice A — currency/unit token detection (deterministic). An explicit ISO
+// code in the value wins over a bare symbol ("$" is ambiguous USD/CAD/AUD, but
+// for the MIXED-unit disclosure goal a symbol that differs from another source's
+// symbol is enough). Extend UNIT_SUFFIXES for non-currency measures (kg, kWh…).
+const RE_ISO_CODE = /\b(USD|EUR|GBP|JPY|CAD|AUD|CHF|CNY|INR|MXN|BRL|ZAR|SEK|NOK|KRW)\b/i;
+const SYMBOL_TO_ISO: Record<string, string> = { '€': 'eur', '£': 'gbp', '¥': 'jpy', '$': 'usd' };
 const RE_PERCENT = /^-?\d+(\.\d+)?\s?%$/;
 const RE_URL = /^https?:\/\/[^\s]+$/i;
 const RE_PHONE = /^[+(]?[\d\s\-().]{7,}$/;
@@ -325,42 +351,22 @@ const RE_FMT_THOUSAND_SEPARATED = /^-?\d{1,3}(,\d{3})+(\.\d+)?$/;
 const RE_FMT_BOOLEAN_TEXT = /^(yes|no|y|n|true|false|t|f)$/i;
 
 /**
- * English/Western default sentinel values. Deterministic-first; novel
- * placeholders in other languages (Spanish "sin datos", German "unbekannt",
- * Japanese "不明") get routed to AI fallback in detect-emission-strategy.ts
- * and cached globally via AIClassificationCache. Per CLAUDE.md, the
- * enumerated list is intentionally narrow + AI-extendable, not a
- * substitute for AI.
- */
-const DEFAULT_SENTINEL_LITERALS = new Set<string>([
-  'unknown',
-  'n/a',
-  'na',
-  'tbd',
-  'tbc',
-  '—',
-  '-',
-  '?',
-  '??',
-  'null',
-  'none',
-  'pending',
-  'unspecified',
-  'unset',
-  'undefined',
-  'not applicable',
-  'not available',
-  'no data',
-  'no value',
-]);
-
-/**
- * Detect whether a single sample value looks like a sentinel/placeholder
- * after lowercase + trim. Pure-deterministic; the AI fallback layer extends
- * this set on demand.
+ * A default placeholder ("N/A", "TBD", "unknown"), after lowercase + trim: one list, shared with the file sync's column
+ * types (placeholder-values.ts). Pure-deterministic; the AI fallback layer extends this set on demand.
  */
 function isSentinelDefault(s: string): boolean {
-  return DEFAULT_SENTINEL_LITERALS.has(s.toLowerCase().trim());
+  return isPlaceholderValue(s);
+}
+
+/** The shape flags a value's text shows, apart from dates (which `classifyValue` returns on first). */
+function textPatterns(s: string, patterns: Set<keyof ValuePatterns>): Set<keyof ValuePatterns> {
+  if (RE_EMAIL.test(s)) patterns.add('isEmail');
+  if (RE_UUID.test(s)) patterns.add('isUuid');
+  if (RE_URL.test(s)) patterns.add('isUrl');
+  if (RE_CURRENCY.test(s) && /\d/.test(s)) patterns.add('isCurrency');
+  if (RE_PERCENT.test(s)) patterns.add('isPercent');
+  if (RE_PHONE.test(s) && /\d{7,}/.test(s.replace(/\D/g, ''))) patterns.add('isPhone');
+  return patterns;
 }
 
 /** Classify a single non-null value into a coarse type tag. */
@@ -375,9 +381,13 @@ function classifyValue(v: unknown): {
     return { type: 'boolean', patterns, asString: String(v) };
   }
   if (typeof v === 'number') {
+    // A NUMBER SHOWS THE SHAPES ITS TEXT DOES (2026-11-25). A profile is built from a column's values as the source wrote them
+    // ("45.00", an amount), and the desktop agent sends the same value as the number 45. With no shapes a number failed every
+    // pattern its column's profile holds, so every cell of a number column scored as a mismatch: the realigner flagged every row of
+    // every agent file and repaired none (landmine "Column realignment is blind on desktop-agent files").
     return {
       type: Number.isInteger(v) ? 'integer' : 'number',
-      patterns,
+      patterns: Number.isFinite(v) ? textPatterns(String(v), patterns) : patterns,
       asString: String(v),
     };
   }
@@ -395,12 +405,7 @@ function classifyValue(v: unknown): {
     patterns.add('isDate');
     return { type: 'date', patterns, asString: s };
   }
-  if (RE_EMAIL.test(s)) patterns.add('isEmail');
-  if (RE_UUID.test(s)) patterns.add('isUuid');
-  if (RE_URL.test(s)) patterns.add('isUrl');
-  if (RE_CURRENCY.test(s) && /\d/.test(s)) patterns.add('isCurrency');
-  if (RE_PERCENT.test(s)) patterns.add('isPercent');
-  if (RE_PHONE.test(s) && /\d{7,}/.test(s.replace(/\D/g, ''))) patterns.add('isPhone');
+  textPatterns(s, patterns);
 
   if (RE_INTEGER.test(s)) return { type: 'integer', patterns, asString: s };
   if (RE_NUMBER.test(s)) return { type: 'number', patterns, asString: s };
@@ -430,6 +435,56 @@ function isNullish(v: unknown): boolean {
  * @param samples — raw column values (typically 30-200 rows)
  * @returns Profile capturing type, enum (if low-cardinality), patterns, ranges
  */
+/**
+ * Extract the currency/unit token a single value carries, or null. ISO code wins over symbol. Any other unit a value
+ * states after its number ("12 kg", "45%", "3.5 mL") is read too (2026-11-21): structural (a number, then text with no
+ * digit), so it holds for any unit in any language, and it is recorded as written (source-unit.ts recordedUnit).
+ */
+function unitOfSample(s: string): string | null {
+  // ⚠ A RATE IS ONE UNIT (2026-11-22): "$0.12/kWh" is dollars PER kilowatt-hour, and was read as `usd`, so a tariff
+  // column was recorded as plain dollars. A currency with a `/<unit>` after the figure reads `usd per kWh`.
+  const t = s.trim();
+  const rate = t.match(/\/\s*([^\d\s/][^\d/]{0,15})$/u);
+  const per = rate ? recordedUnit(rate[1]) : null;
+  const head = rate ? t.slice(0, rate.index) : t;
+  const currency = head.match(RE_ISO_CODE)?.[1].toLowerCase()
+    ?? Object.keys(SYMBOL_TO_ISO).filter((sym) => head.includes(sym)).map((sym) => SYMBOL_TO_ISO[sym])[0];
+  if (currency) return per ? `${currency} per ${per}` : currency;
+  const suffix = t.match(/^[-+]?\d[\d.,\s]*?\s*([^\d\s.,+-][^\d]{0,15})$/u);
+  return suffix ? recordedUnit(suffix[1]) : null;
+}
+
+/**
+ * Deterministic currency/unit detection for 0.21 Slice A. Returns the DOMINANT
+ * unit carried in sample text + the fraction of non-null samples carrying it,
+ * or undefined when there's no clear unit marker (bare numbers, currency in a
+ * separate column, or no marker reaches 60%). Never guesses — leaves it null.
+ * ⚠ VALUES IN TWO OR MORE UNITS RECORD NONE (2026-11-21). "12 kWh" beside "40 therms", or "€5" beside "$9", is a column in
+ * several units: recording the commoner one would state its total in that unit with the others added in. Undefined, so
+ * the column reads as "not stated" (money: assumed USD, marked assumed), never as one unit it is not.
+ * Exported for unit testing.
+ */
+export function detectUnitFromSamples(
+  nonNull: unknown[],
+): { detectedUnit: string; unitConfidence: number } | undefined {
+  if (nonNull.length < 5) return undefined; // need enough evidence
+  const counts = new Map<string, number>();
+  for (const v of nonNull) {
+    const u = unitOfSample(typeof v === 'string' ? v : String(v));
+    if (u) counts.set(u, (counts.get(u) || 0) + 1);
+  }
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [u, c] of counts) {
+    if (c > bestCount) { best = u; bestCount = c; }
+  }
+  if (!best) return undefined;
+  if (counts.size > 1) return undefined;
+  const unitConfidence = bestCount / nonNull.length;
+  if (unitConfidence < 0.6) return undefined; // not dominant enough → leave null
+  return { detectedUnit: best, unitConfidence };
+}
+
 export function buildValueProfile(samples: unknown[]): ValueProfile {
   const sampleSize = samples.length;
   if (sampleSize === 0) {
@@ -571,6 +626,19 @@ export function buildValueProfile(samples: unknown[]): ValueProfile {
   const strategy = detectEmissionStrategyDeterministic(nonNull);
   if (strategy.kind !== 'canonical' || (strategy.sentinelValues && strategy.sentinelValues.length > 0)) {
     profile.emissionStrategy = strategy;
+  }
+
+  // 0.21 Slice A — measure unit/currency detection (deterministic, gated, default-off).
+  // Flags the dominant currency/unit carried in sample text so the MCP fan-out can
+  // DISCLOSE (never convert) when a measure is summed across mixed-unit sources.
+  // Off → byte-neutral (no field written). Flip MEASURE_UNIT_DETECTION_ENABLED=true
+  // when a tenant connects sources in different currencies/units.
+  if (process.env.MEASURE_UNIT_DETECTION_ENABLED === 'true') {
+    const unit = detectUnitFromSamples(nonNull);
+    if (unit) {
+      profile.detectedUnit = unit.detectedUnit;
+      profile.unitConfidence = unit.unitConfidence;
+    }
   }
 
   return profile;
@@ -728,13 +796,69 @@ export function detectEmissionStrategyDeterministic(
  * and picks the highest-scoring alignment.
  */
 export function scoreValueAgainstProfile(value: unknown, profile: ValueProfile): number {
+  return scoreClassifiedAgainstProfile(value, classifyForScoring(value), profile);
+}
+
+/**
+ * What scoring reads of a value, worked out once: null for a value scored as empty. A value is scored against many profiles
+ * (the realigner tries up to 30 arrangements of a row), and working this out is the costly part (2026-11-26).
+ */
+export type ClassifiedValue = ReturnType<typeof classifyValue>;
+export function classifyForScoring(value: unknown): ClassifiedValue | null {
+  return isNullish(value) ? null : classifyValue(value);
+}
+
+/**
+ * {@link scoreValueAgainstProfile} from the value's classification ({@link classifyForScoring} of the same value): the same
+ * score, by construction, since scoreValueAgainstProfile is exactly this with the classification worked out.
+ */
+/**
+ * What scoring reads of a PROFILE, worked out once per profile (2026-11-26): its enum as a Set, the numbers its enum entries
+ * spell, and the patterns it expects (customRegex aside), in the order Object.entries gives them. scoreClassifiedAgainstProfile
+ * built these on every call, Object.entries allocating each time, about 10 million times for one 200,000-row file. Rebuilt
+ * when the profile's enum or patterns object is replaced, or its enum's length changes.
+ */
+interface PreparedProfile {
+  enumRef: unknown[] | undefined;
+  enumLength: number;
+  patternsRef: ValuePatterns | undefined;
+  enumSet: Set<unknown> | null;
+  numericEnum: number[];
+  patternChecks: Array<keyof ValuePatterns>;
+}
+const preparedProfiles = new WeakMap<object, PreparedProfile>();
+function preparedProfile(profile: ValueProfile): PreparedProfile {
+  const enumRef = profile.enumValues as unknown[] | undefined;
+  const cached = preparedProfiles.get(profile);
+  if (cached && cached.enumRef === enumRef && cached.enumLength === (enumRef ? enumRef.length : 0) && cached.patternsRef === profile.patterns) {
+    return cached;
+  }
+  const out: PreparedProfile = {
+    enumRef,
+    enumLength: enumRef ? enumRef.length : 0,
+    patternsRef: profile.patterns,
+    enumSet: enumRef && enumRef.length > 0 ? new Set(enumRef) : null,
+    numericEnum: enumRef ? enumRef.filter((e) => RE_NUMBER.test(String(e).trim())).map((e) => Number(e)) : [],
+    patternChecks: [],
+  };
+  if (profile.patterns) {
+    for (const [name, expected] of Object.entries(profile.patterns) as Array<[keyof ValuePatterns, boolean | string | undefined]>) {
+      if (name === 'customRegex' || !expected) continue;
+      out.patternChecks.push(name);
+    }
+  }
+  preparedProfiles.set(profile, out);
+  return out;
+}
+
+export function scoreClassifiedAgainstProfile(value: unknown, classified: ClassifiedValue | null, profile: ValueProfile): number {
   // Null handling — neutral if column tolerates nulls, mismatch if it doesn't
-  if (isNullish(value)) {
+  if (classified === null) {
     if (profile.nullRate >= 0.05) return 0.7; // nulls are normal here
     return 0.3; // suspicious — column is usually populated
   }
 
-  const { type: vType, patterns: vPatterns, asString } = classifyValue(value);
+  const { type: vType, patterns: vPatterns, asString } = classified;
 
   let score = 0.5; // start neutral
 
@@ -761,9 +885,12 @@ export function scoreValueAgainstProfile(value: unknown, profile: ValueProfile):
     }
   }
 
-  // Enum membership — if profile has an enum, value must be in it
+  // Enum membership — if profile has an enum, value must be in it. A number is in it when an entry holds the same number:
+  // the enum was written from the source's text ("2.50"), and the number 2.5 prints differently (2026-11-25).
+  const prepared = preparedProfile(profile);
   if (profile.enumValues && profile.enumValues.length > 0) {
-    const inEnum = profile.enumValues.includes(asString);
+    const inEnum = (prepared.enumSet as Set<unknown>).has(asString)
+      || (typeof value === 'number' && prepared.numericEnum.some((n) => n === value));
     if (inEnum) {
       score = Math.max(score, 0.95);
     } else {
@@ -779,10 +906,8 @@ export function scoreValueAgainstProfile(value: unknown, profile: ValueProfile):
   // Pattern match — if profile has any pattern flags, check the value
   if (profile.patterns) {
     let patternMatchCount = 0;
-    let patternCheckCount = 0;
-    for (const [name, expected] of Object.entries(profile.patterns) as Array<[keyof ValuePatterns, boolean | string | undefined]>) {
-      if (name === 'customRegex' || !expected) continue;
-      patternCheckCount++;
+    const patternCheckCount = prepared.patternChecks.length;
+    for (const name of prepared.patternChecks) {
       if (vPatterns.has(name)) patternMatchCount++;
     }
     if (patternCheckCount > 0) {

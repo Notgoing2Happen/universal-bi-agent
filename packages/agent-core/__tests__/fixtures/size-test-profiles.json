@@ -1,0 +1,95 @@
+{
+ "transaction_id": {
+  "nullRate": 0,
+  "patterns": {
+   "isCurrency": true
+  },
+  "sampleSize": 10,
+  "uniqueRate": 1,
+  "fkCandidate": {
+   "signal": "integer_id_shape",
+   "reasoning": "name suffix '_id'; integer_id_shape; uniqueRate=1.00",
+   "confidence": 0.95,
+   "suggestedTarget": "transaction.id"
+  },
+  "primaryType": "integer",
+  "numericRange": {
+   "max": 9041615,
+   "min": 58017
+  }
+ },
+ "transaction_date": {
+  "nullRate": 0,
+  "patterns": {
+   "isDate": true
+  },
+  "sampleSize": 10,
+  "uniqueRate": 1,
+  "lengthRange": {
+   "max": 10,
+   "min": 10
+  },
+  "primaryType": "date"
+ },
+ "store_code": {
+  "nullRate": 0,
+  "patterns": {
+   "customRegex": "^ST-\\d{4}$"
+  },
+  "sampleSize": 10,
+  "uniqueRate": 1,
+  "fkCandidate": {
+   "signal": "short_code_shape",
+   "reasoning": "name suffix '_code'; short_code_shape; uniqueRate=1.00",
+   "confidence": 0.95,
+   "suggestedTarget": "store.code"
+  },
+  "lengthRange": {
+   "max": 7,
+   "min": 7
+  },
+  "primaryType": "string",
+  "emissionStrategy": {
+   "kind": "unknown",
+   "confidence": 1,
+   "detectedVia": "deterministic"
+  }
+ },
+ "customer_id": {
+  "nullRate": 0,
+  "patterns": {
+   "isCurrency": true
+  },
+  "sampleSize": 10,
+  "uniqueRate": 1,
+  "fkCandidate": {
+   "signal": "integer_id_shape",
+   "reasoning": "name suffix '_id'; integer_id_shape; uniqueRate=1.00",
+   "confidence": 0.95,
+   "suggestedTarget": "customer.id"
+  },
+  "primaryType": "integer",
+  "numericRange": {
+   "max": 972590,
+   "min": 62834
+  }
+ },
+ "quantity": {
+  "nullRate": 0,
+  "patterns": {
+   "isCurrency": true
+  },
+  "sampleSize": 10,
+  "uniqueRate": 0.8,
+  "fkCandidate": {
+   "signal": "integer_id_shape",
+   "reasoning": "no FK suffix in name; integer_id_shape; uniqueRate=0.80",
+   "confidence": 0.6
+  },
+  "primaryType": "integer",
+  "numericRange": {
+   "max": 20,
+   "min": 1
+  }
+ }
+}

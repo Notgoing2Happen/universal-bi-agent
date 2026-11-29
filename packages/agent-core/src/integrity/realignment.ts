@@ -22,7 +22,35 @@
  * deterministic code applies them at scale. Matches the AI #4 self-healing
  * pattern already in production.
  */
-import { scoreValueAgainstProfile, type ValueProfile } from './value-profile';
+import {
+  classifyForScoring,
+  scoreClassifiedAgainstProfile,
+  scoreValueAgainstProfile,
+  type ClassifiedValue,
+  type ValueProfile,
+} from './value-profile';
+
+/** Scores one value against one profile: scoreValueAgainstProfile, or a scorer for one row that gives the same scores. */
+type ValueScorer = (value: unknown, profile: ValueProfile) => number;
+
+/**
+ * A scorer for ONE row (2026-11-26): each distinct value of the row is classified once (classifyForScoring), and every score
+ * is scoreClassifiedAgainstProfile of that classification, which is what scoreValueAgainstProfile computes, so every score is
+ * the same. A row the realigner searches has its values scored against up to 30 arrangements; classifying each value every
+ * time was the realigner's main cost. Keyed by the value itself: a row holds few, and a Map of them is cheaper than the
+ * classification it saves (a cache across rows, keyed by text, cost as much as it saved, measured on the 200,000-row file).
+ */
+function rowValueScorer(): ValueScorer {
+  const memo = new Map<unknown, ClassifiedValue | null>();
+  return (value, profile) => {
+    let classified = memo.get(value);
+    if (classified === undefined) {
+      classified = classifyForScoring(value);
+      memo.set(value, classified);
+    }
+    return scoreClassifiedAgainstProfile(value, classified, profile);
+  };
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -126,7 +154,8 @@ const DEFAULT_OPTIONS: Required<RealignmentOptions> = {
 function scoreRow(
   row: Record<string, unknown>,
   columnOrder: string[],
-  profiles: Record<string, ValueProfile | undefined>
+  profiles: Record<string, ValueProfile | undefined>,
+  score: ValueScorer = scoreValueAgainstProfile
 ): { score: number; problems: AlignmentDiagnostic[] } {
   if (columnOrder.length === 0) return { score: 1, problems: [] };
 
@@ -138,7 +167,7 @@ function scoreRow(
     const profile = profiles[col];
     if (!profile) continue; // no signal for this column
     const value = row[col];
-    const cellScore = scoreValueAgainstProfile(value, profile);
+    const cellScore = score(value, profile);
     total += cellScore;
     scored++;
     if (cellScore < 0.3) {
@@ -153,6 +182,71 @@ function scoreRow(
 
   if (scored === 0) return { score: 0.5, problems: [] };
   return { score: total / scored, problems };
+}
+
+/**
+ * The positions in `columnOrder` whose column has a profile, in order: the only positions a row's score reads. Kept per
+ * (columnOrder, profiles) pair, which a batch passes unchanged for every row.
+ */
+const profiledPositionsCache = new WeakMap<string[], WeakMap<object, number[] | null>>();
+/** Null when a column name repeats: a built row then holds one value per name, and only building it scores it the same. */
+function profiledPositions(columnOrder: string[], profiles: Record<string, ValueProfile | undefined>): number[] | null {
+  let byProfiles = profiledPositionsCache.get(columnOrder);
+  if (!byProfiles) { byProfiles = new WeakMap(); profiledPositionsCache.set(columnOrder, byProfiles); }
+  let out = byProfiles.get(profiles);
+  if (out === undefined) {
+    if (new Set(columnOrder).size !== columnOrder.length) {
+      out = null;
+    } else {
+      out = [];
+      for (let i = 0; i < columnOrder.length; i++) if (profiles[columnOrder[i]]) out.push(i);
+    }
+    byProfiles.set(profiles, out);
+  }
+  return out;
+}
+
+/**
+ * THE SCORE OF A SHIFTED ROW, WITHOUT BUILDING IT (2026-11-26). Exactly `scoreRow(buildShiftedRow(row, columnOrder, shift,
+ * pivot), columnOrder, profiles).score`: the same values scored against the same profiles, added in the same order (the
+ * profiled positions in column order), so the same number to the last bit. The shift search scored up to 30 candidates per
+ * row that did not fit its profiles, each a new object of every column: on prod's 200,000-row sales file, 54,892 such rows
+ * held Cube's one event loop for 20.4 s (landmine "Realigning a 200,000-row agent read holds Cube's process").
+ *
+ * `beat` (the best score so far): scoring stops once the cells left, each scoring at most 1, cannot bring the candidate above
+ * it, and a number below `beat` is returned. The search keeps a candidate only when its score is above `beat`, so it keeps
+ * the same one. The margin (1e-9) is far above the rounding of a sum of a row's cell scores, so a candidate that would score
+ * above `beat` is always scored to the end, in the same order, to the same number.
+ */
+function scoreShiftedRow(
+  row: Record<string, unknown>,
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  shift: number,
+  pivot: number,
+  score: ValueScorer = scoreValueAgainstProfile,
+  beat: number = -Infinity
+): number {
+  if (columnOrder.length === 0) return 1;
+  const positions = profiledPositions(columnOrder, profiles);
+  if (positions === null) return scoreRow(buildShiftedRow(row, columnOrder, shift, pivot), columnOrder, profiles, score).score;
+  if (positions.length === 0) return 0.5;
+  const m = positions.length;
+  const stopBelow = beat === -Infinity ? -Infinity : (beat - 1e-9) * m;
+  let total = 0;
+  for (let k = 0; k < m; k++) {
+    const i = positions[k];
+    let value: unknown;
+    if (i < pivot) {
+      value = row[columnOrder[i]];
+    } else {
+      const sourceCol = columnOrder[i + shift];
+      value = sourceCol !== undefined ? row[sourceCol] : null;
+    }
+    total += score(value, profiles[columnOrder[i]] as ValueProfile);
+    if (total + (m - k - 1) < stopBelow) return total / m;
+  }
+  return total / m;
 }
 
 function describeMismatch(value: unknown, profile: ValueProfile): string {
@@ -262,7 +356,8 @@ function searchSwaps(
   startScore: number,
   startProblems: AlignmentDiagnostic[],
   maxSwapCandidates: number,
-  improvementThreshold: number
+  improvementThreshold: number,
+  score: ValueScorer = scoreValueAgainstProfile
 ): { score: number; swaps: Array<[string, string]>; row: Record<string, unknown> } | null {
   // Greedy multi-swap: apply best single swap if it improves, then look for another
   const MAX_ITERATIONS = 3;
@@ -290,9 +385,9 @@ function searchSwaps(
         const a = candidates[i];
         const b = candidates[j];
         const swapped = applySwaps(currentRow, [[a, b]]);
-        const { score } = scoreRow(swapped, columnOrder, profiles);
-        if (score > bestPairScore) {
-          bestPairScore = score;
+        const swappedScore = scoreRow(swapped, columnOrder, profiles, score).score;
+        if (swappedScore > bestPairScore) {
+          bestPairScore = swappedScore;
           bestPair = [a, b];
           bestRow = swapped;
         }
@@ -306,7 +401,7 @@ function searchSwaps(
     currentRow = bestRow;
     currentScore = bestPairScore;
     // Recompute problems for next iteration
-    const next = scoreRow(currentRow, columnOrder, profiles);
+    const next = scoreRow(currentRow, columnOrder, profiles, score);
     currentProblems = next.problems;
   }
 
@@ -330,8 +425,11 @@ export function checkRowAlignment(
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const { row, columnOrder, profiles } = input;
 
+  // One scorer for this row: each of its values is classified once (rowValueScorer), for every score below.
+  const score = rowValueScorer();
+
   // 1. Score the original row
-  const original = scoreRow(row, columnOrder, profiles);
+  const original = scoreRow(row, columnOrder, profiles, score);
 
   // Aligned check uses BOTH a healthy mean score AND a critical-column floor.
   // Without the floor, a row with a few profile-broken cells gets drowned out
@@ -371,21 +469,22 @@ export function checkRowAlignment(
   let bestRow: Record<string, unknown> | null = null;
   let bestSwaps: Array<[string, string]> = [];
 
+  // Each candidate is scored without being built (scoreShiftedRow); only the winner is built, after the search. A shift is
+  // never 0 here, so a winner always has bestShift !== 0, and the row built from it is the candidate that won.
   for (const pivot of candidatePivots) {
     for (let s = 1; s <= opts.maxShift; s++) {
       for (const shift of [-s, s]) {
-        const candidate = buildShiftedRow(row, columnOrder, shift, pivot);
-        const { score } = scoreRow(candidate, columnOrder, profiles);
-        if (score > bestScore) {
-          bestScore = score;
+        const shiftedScore = scoreShiftedRow(row, columnOrder, profiles, shift, pivot, score, bestScore);
+        if (shiftedScore > bestScore) {
+          bestScore = shiftedScore;
           bestShift = shift;
           bestPivot = pivot;
-          bestRow = candidate;
           bestSwaps = [];
         }
       }
     }
   }
+  if (bestShift !== 0) bestRow = buildShiftedRow(row, columnOrder, bestShift, bestPivot);
 
   // 2b. Cross-column swap search (referential integrity extension).
   // Closes the same-type column-shift gap that pivot-shifts can't catch:
@@ -396,7 +495,7 @@ export function checkRowAlignment(
   if (opts.enableSwapSearch) {
     const swapBaseRow = bestRow || row;
     const swapBaseScore = bestScore;
-    const swapBaseProblems = scoreRow(swapBaseRow, columnOrder, profiles).problems;
+    const swapBaseProblems = scoreRow(swapBaseRow, columnOrder, profiles, score).problems;
     const swapResult = searchSwaps(
       swapBaseRow,
       columnOrder,
@@ -404,7 +503,8 @@ export function checkRowAlignment(
       swapBaseScore,
       swapBaseProblems,
       opts.maxSwapCandidates,
-      opts.improvementThreshold
+      opts.improvementThreshold,
+      score
     );
     if (swapResult && swapResult.score > bestScore) {
       bestScore = swapResult.score;
@@ -423,7 +523,7 @@ export function checkRowAlignment(
   // the evidence. Allow these through with a softer improvement floor.
   let criticalsFixed = false;
   if (hasTransformation && bestRow && hasCriticallyBrokenColumn) {
-    const postProblems = scoreRow(bestRow, columnOrder, profiles).problems;
+    const postProblems = scoreRow(bestRow, columnOrder, profiles, score).problems;
     const stillBroken = postProblems.some((p) => p.score < 0.2);
     criticalsFixed = !stillBroken;
   }
@@ -495,19 +595,20 @@ export interface RealignBatchOptions extends RealignmentOptions {
   exampleCap?: number;
 }
 
-/**
- * Apply realignment across a batch of rows.
- *
- * Returns the (possibly modified) row set plus a summary suitable for logging.
- * No throws — safe to call on any row set; rows without profiles are passed
- * through unchanged.
- */
-export function realignRows(
+interface BatchRun {
+  out: Record<string, unknown>[];
+  summary: RealignBatchSummary;
+  mode: 'drop' | 'keep' | 'mark';
+  cap: number;
+  improvementFloor: number;
+}
+
+/** The result for a batch nothing can be compared against (no profile, or no row), or the state of a batch to tally. */
+function startBatch(
   rows: Record<string, unknown>[],
-  columnOrder: string[],
   profiles: Record<string, ValueProfile | undefined>,
-  options: RealignBatchOptions = {}
-): { rows: Record<string, unknown>[]; summary: RealignBatchSummary } {
+  options: RealignBatchOptions
+): { done: { rows: Record<string, unknown>[]; summary: RealignBatchSummary } } | { run: BatchRun } {
   const mode = options.quarantineMode ?? 'keep';
   const cap = options.exampleCap ?? 5;
 
@@ -515,16 +616,18 @@ export function realignRows(
   const profileCount = Object.values(profiles).filter((p) => p != null).length;
   if (profileCount === 0 || rows.length === 0) {
     return {
-      rows,
-      summary: {
-        total: rows.length,
-        aligned: rows.length,
-        realigned: 0,
-        quarantined: 0,
-        suspectedShift: 0,
-        realignedByKind: { shiftOnly: 0, swapOnly: 0, shiftPlusSwap: 0 },
-        realignmentExamples: [],
-        quarantineExamples: [],
+      done: {
+        rows,
+        summary: {
+          total: rows.length,
+          aligned: rows.length,
+          realigned: 0,
+          quarantined: 0,
+          suspectedShift: 0,
+          realignedByKind: { shiftOnly: 0, swapOnly: 0, shiftPlusSwap: 0 },
+          realignmentExamples: [],
+          quarantineExamples: [],
+        },
       },
     };
   }
@@ -535,78 +638,183 @@ export function realignRows(
   // minus only the absolute-score confidence the auto-apply also requires.
   const improvementFloor = options.improvementThreshold ?? DEFAULT_OPTIONS.improvementThreshold;
 
-  const out: Record<string, unknown>[] = [];
-  const summary: RealignBatchSummary = {
-    total: rows.length,
-    aligned: 0,
-    realigned: 0,
-    quarantined: 0,
-    suspectedShift: 0,
-    realignedByKind: { shiftOnly: 0, swapOnly: 0, shiftPlusSwap: 0 },
-    realignmentExamples: [],
-    quarantineExamples: [],
+  return {
+    run: {
+      out: [],
+      summary: {
+        total: rows.length,
+        aligned: 0,
+        realigned: 0,
+        quarantined: 0,
+        suspectedShift: 0,
+        realignedByKind: { shiftOnly: 0, swapOnly: 0, shiftPlusSwap: 0 },
+        realignmentExamples: [],
+        quarantineExamples: [],
+      },
+      mode,
+      cap,
+      improvementFloor,
+    },
   };
+}
 
+/** One row of a batch: its verdict counted, and the row (as it is, realigned, or marked) added to the output. */
+function tallyRow(run: BatchRun, row: Record<string, unknown>, i: number, verdict: AlignmentVerdict): void {
+  const { summary, out, mode, cap, improvementFloor } = run;
+  if (verdict.kind === 'aligned') {
+    summary.aligned++;
+    out.push(row);
+  } else if (verdict.kind === 'realigned') {
+    summary.realigned++;
+    const hasShift = verdict.transformation.shift !== 0;
+    const hasSwap = verdict.transformation.swaps.length > 0;
+    if (hasShift && hasSwap) summary.realignedByKind.shiftPlusSwap++;
+    else if (hasSwap) summary.realignedByKind.swapOnly++;
+    else summary.realignedByKind.shiftOnly++;
+    if (summary.realignmentExamples.length < cap) {
+      summary.realignmentExamples.push({
+        rowIdx: i,
+        shift: verdict.shift,
+        pivot: verdict.pivot,
+        swaps: verdict.transformation.swaps,
+        before: verdict.originalScore,
+        after: verdict.newScore,
+      });
+    }
+    out.push(verdict.realigned);
+  } else {
+    // quarantine
+    summary.quarantined++;
+    // Count POSITIVE shift evidence: a candidate arrangement scored materially
+    // better than the original. Absence of a better arrangement → the row
+    // failed its profile but isn't shifted (incomplete enum / unverifiable
+    // numeric) → NOT a suspected shift.
+    if (
+      verdict.kind === 'quarantine' &&
+      verdict.bestAttempt &&
+      verdict.bestAttempt.score - verdict.originalScore >= improvementFloor
+    ) {
+      summary.suspectedShift++;
+    }
+    if (summary.quarantineExamples.length < cap) {
+      summary.quarantineExamples.push({
+        rowIdx: i,
+        score: verdict.originalScore,
+        problems: verdict.diagnostics.slice(0, 5),
+      });
+    }
+    if (mode === 'keep') {
+      out.push(row);
+    } else if (mode === 'mark') {
+      out.push({
+        ...row,
+        __quarantine_reason: verdict.diagnostics
+          .slice(0, 3)
+          .map((d) => `${d.column}: ${d.reason}`)
+          .join(' | '),
+      });
+    }
+    // 'drop' → don't push
+  }
+}
+
+/**
+ * Apply realignment across a batch of rows.
+ *
+ * Returns the (possibly modified) row set plus a summary suitable for logging.
+ * No throws — safe to call on any row set; rows without profiles are passed
+ * through unchanged.
+ *
+ * Synchronous: a server answering other requests in the same process calls {@link realignRowsAsync}, which gives the
+ * same result and lets the event loop run between slices.
+ */
+export function realignRows(
+  rows: Record<string, unknown>[],
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  options: RealignBatchOptions = {}
+): { rows: Record<string, unknown>[]; summary: RealignBatchSummary } {
+  const started = startBatch(rows, profiles, options);
+  if ('done' in started) return started.done;
+  const { run } = started;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const verdict = checkRowAlignment({ row, columnOrder, profiles }, options);
-
-    if (verdict.kind === 'aligned') {
-      summary.aligned++;
-      out.push(row);
-    } else if (verdict.kind === 'realigned') {
-      summary.realigned++;
-      const hasShift = verdict.transformation.shift !== 0;
-      const hasSwap = verdict.transformation.swaps.length > 0;
-      if (hasShift && hasSwap) summary.realignedByKind.shiftPlusSwap++;
-      else if (hasSwap) summary.realignedByKind.swapOnly++;
-      else summary.realignedByKind.shiftOnly++;
-      if (summary.realignmentExamples.length < cap) {
-        summary.realignmentExamples.push({
-          rowIdx: i,
-          shift: verdict.shift,
-          pivot: verdict.pivot,
-          swaps: verdict.transformation.swaps,
-          before: verdict.originalScore,
-          after: verdict.newScore,
-        });
-      }
-      out.push(verdict.realigned);
-    } else {
-      // quarantine
-      summary.quarantined++;
-      // Count POSITIVE shift evidence: a candidate arrangement scored materially
-      // better than the original. Absence of a better arrangement → the row
-      // failed its profile but isn't shifted (incomplete enum / unverifiable
-      // numeric) → NOT a suspected shift.
-      if (
-        verdict.kind === 'quarantine' &&
-        verdict.bestAttempt &&
-        verdict.bestAttempt.score - verdict.originalScore >= improvementFloor
-      ) {
-        summary.suspectedShift++;
-      }
-      if (summary.quarantineExamples.length < cap) {
-        summary.quarantineExamples.push({
-          rowIdx: i,
-          score: verdict.originalScore,
-          problems: verdict.diagnostics.slice(0, 5),
-        });
-      }
-      if (mode === 'keep') {
-        out.push(row);
-      } else if (mode === 'mark') {
-        out.push({
-          ...row,
-          __quarantine_reason: verdict.diagnostics
-            .slice(0, 3)
-            .map((d) => `${d.column}: ${d.reason}`)
-            .join(' | '),
-        });
-      }
-      // 'drop' → don't push
-    }
+    tallyRow(run, row, i, checkRowAlignment({ row, columnOrder, profiles }, options));
   }
+  return { rows: run.out, summary: run.summary };
+}
 
-  return { rows: out, summary };
+// ─────────────────────────────────────────────────────────────────────────────
+// The same, in slices (2026-11-26)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The longest the realigner runs before it lets the event loop go (ms). Cube answers every workspace on ONE event loop, and
+ * realigning prod's 200,000-row sales file held it for 20.4 s: access checks queued behind it timed out ("Unable to verify
+ * subscription status") and a read the web app was waiting on failed (landmine "Realigning a 200,000-row agent read holds
+ * Cube's process"). Sliced, the work takes as long, and nothing waits behind it for more than a slice.
+ */
+export const REALIGN_SLICE_MS = 16;
+
+const nowMs = (): number => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+/** One turn of the event loop: setImmediate where there is one (Node), a timer of 0 elsewhere. */
+const yieldToEventLoop: () => Promise<void> = typeof setImmediate === 'function'
+  ? () => new Promise<void>((resolve) => { setImmediate(resolve); })
+  : () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+
+/** Checks the clock every 64 rows, and lets the event loop go once a slice has run its length. */
+function slicer(sliceMs: number): () => Promise<void> | null {
+  let last = nowMs();
+  let n = 0;
+  return () => {
+    if ((++n & 63) !== 0) return null;
+    if (nowMs() - last < sliceMs) return null;
+    return yieldToEventLoop().then(() => { last = nowMs(); });
+  };
+}
+
+/**
+ * {@link realignRows}, letting the event loop run every `sliceMs` (default {@link REALIGN_SLICE_MS}). The same verdicts in the
+ * same order, so the same rows and summary.
+ */
+export async function realignRowsAsync(
+  rows: Record<string, unknown>[],
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  options: RealignBatchOptions = {},
+  sliceMs: number = REALIGN_SLICE_MS
+): Promise<{ rows: Record<string, unknown>[]; summary: RealignBatchSummary }> {
+  const started = startBatch(rows, profiles, options);
+  if ('done' in started) return started.done;
+  const { run } = started;
+  const due = slicer(sliceMs);
+  for (let i = 0; i < rows.length; i++) {
+    const pause = due();
+    if (pause) await pause;
+    const row = rows[i];
+    tallyRow(run, row, i, checkRowAlignment({ row, columnOrder, profiles }, options));
+  }
+  return { rows: run.out, summary: run.summary };
+}
+
+/**
+ * The places of the rows that do not fit their columns (checkRowAlignment's verdict is not `aligned`), in order, letting the
+ * event loop run every `sliceMs`: the scan a read that fetched only some columns gets in place of a realignment.
+ */
+export async function misfitRowPositionsAsync(
+  rows: Record<string, unknown>[],
+  columnOrder: string[],
+  profiles: Record<string, ValueProfile | undefined>,
+  options: RealignmentOptions = {},
+  sliceMs: number = REALIGN_SLICE_MS
+): Promise<number[]> {
+  const out: number[] = [];
+  const due = slicer(sliceMs);
+  for (let i = 0; i < rows.length; i++) {
+    const pause = due();
+    if (pause) await pause;
+    const verdict = checkRowAlignment({ row: rows[i], columnOrder, profiles }, options);
+    if (!verdict || verdict.kind !== 'aligned') out.push(i);
+  }
+  return out;
 }
