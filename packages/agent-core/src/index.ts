@@ -134,3 +134,6 @@ export type {
 
 // Parsed-file cache (Phase 1)
 export { getOrLoadParsedRows, invalidateFileCache } from './file-cache';
+
+// Relay result delivery: a failed post is sent again, never replaced by its own error (2026-11-29)
+export { deliverResult, DEFAULT_DELIVERY_WAITS_MS } from './relay-delivery';

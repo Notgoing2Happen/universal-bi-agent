@@ -56,6 +56,7 @@ import {
   isDuckdbAvailable,
   acquireInBackground,
   nativeEngineAllowed,
+  deliverResult,
 } from '@universal-bi/agent-core';
 
 // Wire up watcher events to IPC so they reach the Tauri UI
@@ -457,11 +458,21 @@ let _batchConfig = null;           // config captured for the deferred flush
 let _batchEndpointUnavailable = false; // sticky once the batch route 404/405s
 
 async function postSingleResult(id, body, config) {
-  await fetch(`${config.platformUrl}/api/agent/queries/${id}/result`, {
+  const res = await fetch(`${config.platformUrl}/api/agent/queries/${id}/result`, {
     method: 'POST',
     headers: { 'Authorization': `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(RESULT_POST_TIMEOUT_MS),
+  });
+  // A server error is a delivery that did not happen: deliverResult sends it again. A 4xx (the platform no longer waits for
+  // this query) is final.
+  if (res.status >= 500) throw new Error(`result post returned ${res.status}`);
+}
+
+/** Send a result, again with the same body when the post fails (2026-11-29, agent-core relay-delivery.ts). */
+function postResultWithRetry(id, body, config) {
+  return deliverResult(() => postSingleResult(id, body, config), {
+    onRetry: (attempt, err, waitMs) => console.error(`[Sidecar] result post for ${id} failed (${err.message}); sending it again in ${waitMs / 1000} s`),
   });
 }
 
@@ -477,7 +488,7 @@ async function flushResultBuffer() {
   // Lone result → direct post (no batch route dependency; identical to today).
   if (batch.length === 1) {
     const { id, ...body } = batch[0];
-    try { await postSingleResult(id, body, config); }
+    try { await postResultWithRetry(id, body, config); }
     catch (e) { console.error(`[Sidecar] result post failed for ${id}:`, e.message); }
     return;
   }
@@ -505,7 +516,7 @@ async function flushResultBuffer() {
   // Fallback: deliver each result individually (old platform or a failed batch POST).
   // Per-id + independent, so a single failure can't drop a sibling.
   await Promise.allSettled(batch.map(({ id, ...body }) =>
-    postSingleResult(id, body, config).catch(
+    postResultWithRetry(id, body, config).catch(
       (e) => console.error(`[Sidecar] fallback result post failed for ${id}:`, e.message))));
 }
 
@@ -525,8 +536,10 @@ function enqueueResult(id, body, config) {
  * polling loop (in parallel via Promise.allSettled).
  */
 async function processRelayQuery(query, config) {
+  const isSequenceRegion = query.extra?.type === 'sequence-region';
+  // 1. Run the query on this machine. Its result, or its failure here, is the answer to post.
+  let resultBody;
   try {
-    const isSequenceRegion = query.extra?.type === 'sequence-region';
     const endpoint = isSequenceRegion ? 'sequence-region' : 'query';
     const requestBody = isSequenceRegion
       ? {
@@ -560,7 +573,6 @@ async function processRelayQuery(query, config) {
       body: JSON.stringify(requestBody),
     });
 
-    let resultBody;
     if (queryRes.ok) {
       const result = await queryRes.json();
       // Forward the FULL envelope (data + pushdown fields aggregationApplied /
@@ -582,28 +594,26 @@ async function processRelayQuery(query, config) {
       resultBody = { error: `Local query failed: ${queryRes.status}` };
     }
 
-    // Deliver: coalesce normal-query results into a batch POST when enabled, else
-    // post directly to /:id/result (today's path). Sequence-region never coalesces.
-    if (BATCH_RESULT_POSTS && !isSequenceRegion) {
-      enqueueResult(query.id, resultBody, config);
-    } else {
-      await postSingleResult(query.id, resultBody, config);
-    }
-
-    console.error(`[Sidecar] Relay query ${query.id} completed`);
   } catch (queryErr) {
+    // The query itself failed on this machine (its read server did not answer): that is its answer.
     console.error(`[Sidecar] Relay query ${query.id} failed:`, queryErr.message);
-    // Recompute the sequence-region flag locally (don't depend on a try-scoped const
-    // that may be in TDZ if the throw raced its init) so error delivery never coalesces
-    // a sequence-region result.
-    const isSeqRegion = query.extra?.type === 'sequence-region';
-    if (BATCH_RESULT_POSTS && !isSeqRegion) {
-      enqueueResult(query.id, { error: queryErr.message }, config);
-    } else {
-      try {
-        await postSingleResult(query.id, { error: queryErr.message }, config);
-      } catch { /* ignore */ }
-    }
+    resultBody = { error: queryErr.message };
+  }
+
+  // 2. Deliver it: coalesced into a batch POST when enabled, else posted to /:id/result. A post that fails is sent again
+  // with the SAME result (postResultWithRetry); it is never replaced by the post's own error, which the platform takes for
+  // the query's answer (2026-11-29: "fetch failed" arrived in place of a 413, and the question failed). Sequence-region
+  // never coalesces.
+  if (BATCH_RESULT_POSTS && !isSequenceRegion) {
+    enqueueResult(query.id, resultBody, config);
+    console.error(`[Sidecar] Relay query ${query.id} completed`);
+    return;
+  }
+  try {
+    await postResultWithRetry(query.id, resultBody, config);
+    console.error(`[Sidecar] Relay query ${query.id} completed`);
+  } catch (postErr) {
+    console.error(`[Sidecar] Relay query ${query.id}: its result could not be delivered (${postErr.message})`);
   }
 }
 

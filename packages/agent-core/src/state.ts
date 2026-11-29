@@ -116,11 +116,15 @@ export function saveState(state: AgentState): void {
 
 /**
  * Compute SHA-256 hash of a file (streaming for large files).
+ *
+ * In 4 MB pieces, not the stream's default 64 KB (2026-11-29): each piece is one turn of the read server's event loop, and
+ * while a big file's check runs a turn waits for a batch of its work. A 628 MB file in 64 KB pieces is about 10,000 turns;
+ * measured during two checks, a raw read spent 157.8 s hashing before its answer.
  */
 export function computeFileHash(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
     stream.on('data', chunk => hash.update(chunk));
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);

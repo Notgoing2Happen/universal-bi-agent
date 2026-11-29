@@ -103,4 +103,9 @@ export interface QuerySpec {
    *  _diag.selfVerifyShapeSig so the platform binds the self-verify streak to the EXACT agg
    *  shape (a SUM proof must not authorize an AVG serve). */
   selfVerifyShapeSig?: string;
+  /** Self-verify of a big file (2026-11-29): the counted columns the platform reads as numbers, dates or booleans. The
+   *  platform treats a placeholder in such a column as missing before it counts, which the reference total does not, so
+   *  the agent counts the values of these columns that are not plain values of their type (`typedCountDirty`); the
+   *  platform gives the count only when that is 0. */
+  typedCountColumns?: string[];
 }
